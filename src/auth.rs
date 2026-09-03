@@ -440,6 +440,10 @@ async fn resolve_session_user(
 pub struct AuthUser {
     pub user: User,
     pub impersonation: Option<ImpersonationInfo>,
+    /// Language for host-facing rendering: the user's saved preference when set
+    /// and supported, else `Accept-Language`, else English. Resolved here because
+    /// the extractor is the one place that has both the user row and the headers.
+    pub lang: &'static str,
 }
 
 impl FromRequestParts<Arc<AppState>> for AuthUser {
@@ -451,10 +455,14 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
     ) -> Result<Self, Self::Rejection> {
         let jar = CookieJar::from_headers(&parts.headers);
         match resolve_session_user(&state.pool, &jar).await {
-            Some((user, impersonation)) => Ok(AuthUser {
-                user,
-                impersonation,
-            }),
+            Some((user, impersonation)) => {
+                let lang = crate::i18n::resolve(user.language.as_deref(), &parts.headers);
+                Ok(AuthUser {
+                    user,
+                    impersonation,
+                    lang,
+                })
+            }
             None => Err(Redirect::to("/auth/login").into_response()),
         }
     }
@@ -466,6 +474,7 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
 pub struct OptionalAuthUser {
     pub user: Option<User>,
     pub impersonation: Option<ImpersonationInfo>,
+    pub lang: &'static str,
 }
 
 impl FromRequestParts<Arc<AppState>> for OptionalAuthUser {
@@ -480,16 +489,24 @@ impl FromRequestParts<Arc<AppState>> for OptionalAuthUser {
             Some((u, info)) => (Some(u), info),
             None => (None, None),
         };
+        let lang = crate::i18n::resolve(
+            user.as_ref().and_then(|u| u.language.as_deref()),
+            &parts.headers,
+        );
         Ok(OptionalAuthUser {
             user,
             impersonation,
+            lang,
         })
     }
 }
 
 /// Extractor that requires an admin user. Returns 403 if not admin.
 /// Always uses the real session user, ignoring impersonation.
-pub struct AdminUser(pub User);
+pub struct AdminUser {
+    pub user: User,
+    pub lang: &'static str,
+}
 
 impl FromRequestParts<Arc<AppState>> for AdminUser {
     type Rejection = Response;
@@ -507,7 +524,10 @@ impl FromRequestParts<Arc<AppState>> for AdminUser {
         };
 
         match real_user {
-            Some(user) if user.role == "admin" => Ok(AdminUser(user)),
+            Some(user) if user.role == "admin" => {
+                let lang = crate::i18n::resolve(user.language.as_deref(), &parts.headers);
+                Ok(AdminUser { user, lang })
+            }
             Some(_) => Err((StatusCode::FORBIDDEN, "Admin access required").into_response()),
             None => Err(Redirect::to("/auth/login").into_response()),
         }
@@ -549,7 +569,11 @@ pub struct RegisterForm {
     pub password: String,
 }
 
-async fn login_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> Response {
+async fn login_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    jar: CookieJar,
+) -> Response {
     // If already authenticated, redirect to dashboard
     if let Some(token) = jar.get(SESSION_COOKIE).map(|c| c.value().to_string()) {
         if validate_session(&state.pool, &token).await.is_some() {
@@ -574,8 +598,14 @@ async fn login_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> Respo
         Err(e) => return crate::web::internal_error_response("template render", &e),
     };
     let body = Html(
-        tmpl.render(minijinja::context! { error => "", oidc_enabled => oidc_enabled, registration_enabled => registration_enabled, csrf_token => csrf_token })
-            .unwrap_or_default(),
+        tmpl.render(minijinja::context! {
+            lang => crate::i18n::detect_from_headers(&headers),
+            error => "",
+            oidc_enabled => oidc_enabled,
+            registration_enabled => registration_enabled,
+            csrf_token => csrf_token,
+        })
+        .unwrap_or_default(),
     );
     ([("Set-Cookie", csrf_cookie_value(&csrf_token))], body).into_response()
 }
@@ -589,11 +619,12 @@ async fn login_handler(
     if let Err(resp) = verify_csrf_token(&headers, &form._csrf) {
         return resp;
     }
+    let lang = crate::i18n::detect_from_headers(&headers);
     let client_ip = crate::web::client_ip_for_rate_limit(&headers);
 
     if state.login_limiter.check_limited(&client_ip).await {
         tracing::warn!(ip = %client_ip, "rate limited");
-        return render_login_error(&state, "Too many login attempts. Please try again later.");
+        return render_login_error(&state, lang, "auth-error-rate-limited");
     }
 
     let user_row = sqlx::query_as::<_, User>(
@@ -616,13 +647,13 @@ async fn login_handler(
         Some(u) if password_ok => u,
         _ => {
             tracing::warn!(email = %form.email, ip = %client_ip, "login failed");
-            return render_login_error(&state, "Invalid email or password");
+            return render_login_error(&state, lang, "auth-error-invalid-credentials");
         }
     };
 
     let session = match create_session(&state.pool, &user.id).await {
         Ok(s) => s,
-        Err(_) => return render_login_error(&state, "Internal error"),
+        Err(_) => return render_login_error(&state, lang, "auth-error-internal"),
     };
 
     let cookie = format!(
@@ -637,7 +668,11 @@ async fn login_handler(
     (jar, [("Set-Cookie", cookie)], Redirect::to("/dashboard")).into_response()
 }
 
-async fn register_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> Response {
+async fn register_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    jar: CookieJar,
+) -> Response {
     // If already authenticated, redirect to dashboard
     if let Some(token) = jar.get(SESSION_COOKIE).map(|c| c.value().to_string()) {
         if validate_session(&state.pool, &token).await.is_some() {
@@ -672,6 +707,7 @@ async fn register_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> Re
     };
     let body = Html(
         tmpl.render(minijinja::context! {
+            lang => crate::i18n::detect_from_headers(&headers),
             error => "",
             allowed_domains => auth_config.allowed_email_domains,
             csrf_token => csrf_token,
@@ -690,33 +726,33 @@ async fn register_handler(
     if let Err(resp) = verify_csrf_token(&headers, &form._csrf) {
         return resp;
     }
+    let lang = crate::i18n::detect_from_headers(&headers);
     let auth_config = match get_auth_config(&state.pool).await {
         Ok(c) => c,
-        Err(_) => return Html("Internal error".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(lang, "auth-error-internal", None)).into_response()
+        }
     };
 
     if !auth_config.registration_enabled {
-        return Html("Registration is disabled.".to_string()).into_response();
+        return Html(crate::i18n::translate(
+            lang,
+            "auth-error-registration-disabled",
+            None,
+        ))
+        .into_response();
     }
 
     // Validate name
     let name = form.name.trim();
     if name.is_empty() || name.len() > 255 {
-        return render_register_error(
-            &state,
-            "Name must be between 1 and 255 characters",
-            &auth_config,
-        );
+        return render_register_error(&state, lang, "auth-error-name-length", &auth_config);
     }
 
     // Validate email format
     let email = form.email.trim();
     if email.is_empty() || email.len() > 255 {
-        return render_register_error(
-            &state,
-            "Email must be between 1 and 255 characters",
-            &auth_config,
-        );
+        return render_register_error(&state, lang, "auth-error-email-length", &auth_config);
     }
     if !email.contains('@')
         || email
@@ -724,21 +760,17 @@ async fn register_handler(
             .next()
             .is_none_or(|domain| !domain.contains('.'))
     {
-        return render_register_error(&state, "Please enter a valid email address", &auth_config);
+        return render_register_error(&state, lang, "auth-error-email-invalid", &auth_config);
     }
 
     // Validate email domain
     if !is_email_allowed(&form.email, &auth_config.allowed_email_domains) {
-        return render_register_error(&state, "Email domain not allowed", &auth_config);
+        return render_register_error(&state, lang, "auth-error-email-domain", &auth_config);
     }
 
     // Validate password length
     if form.password.len() < 12 {
-        return render_register_error(
-            &state,
-            "Password must be at least 12 characters",
-            &auth_config,
-        );
+        return render_register_error(&state, lang, "auth-error-password-length", &auth_config);
     }
 
     // Check if email already taken
@@ -749,18 +781,18 @@ async fn register_handler(
         .unwrap_or(None);
 
     if existing.is_some() {
-        return render_register_error(&state, "Email already registered", &auth_config);
+        return render_register_error(&state, lang, "auth-error-email-taken", &auth_config);
     }
 
     let password_hash = match hash_password(&form.password) {
         Ok(h) => h,
-        Err(_) => return render_register_error(&state, "Internal error", &auth_config),
+        Err(_) => return render_register_error(&state, lang, "auth-error-internal", &auth_config),
     };
 
     let user_id = uuid::Uuid::new_v4().to_string();
     let username = match generate_username(&state.pool, &form.email).await {
         Ok(u) => u,
-        Err(_) => return render_register_error(&state, "Internal error", &auth_config),
+        Err(_) => return render_register_error(&state, lang, "auth-error-internal", &auth_config),
     };
 
     if create_local_user(
@@ -775,7 +807,7 @@ async fn register_handler(
     .await
     .is_err()
     {
-        return render_register_error(&state, "Failed to create account", &auth_config);
+        return render_register_error(&state, lang, "auth-error-create-failed", &auth_config);
     }
 
     // Link to existing account or create a new one
@@ -993,6 +1025,27 @@ struct OidcCallbackQuery {
     state: String,
 }
 
+/// Whether an ID token's `azp` (authorized party) claim is acceptable.
+///
+/// Because [`oidc_callback`] accepts ID tokens carrying audiences beyond our
+/// own `client_id`, this is the check that stops a multi-audience token minted
+/// for a *different* client, which happens to also list ours, from logging that
+/// client's user in. OIDC Core section 3.1.3.7 step 5 mandates it and
+/// `openidconnect` 4 does not implement it: the crate has the code written out
+/// in `verification/mod.rs` but commented out, deferred pending a clear use
+/// case.
+///
+/// A token with no `azp` is accepted, since IdPs commonly omit it and the nonce
+/// binding plus the mandatory `client_id`-in-`aud` check still apply. An `azp`
+/// present with no configured `client_id` to compare against fails closed.
+fn azp_matches_client(azp: Option<&str>, client_id: Option<&str>) -> bool {
+    match (azp, client_id) {
+        (None, _) => true,
+        (Some(azp), Some(client_id)) => azp == client_id,
+        (Some(_), None) => false,
+    }
+}
+
 async fn oidc_callback(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
@@ -1055,11 +1108,45 @@ async fn oidc_callback(
         None => return Html("No ID token in response.".to_string()).into_response(),
     };
 
-    let verifier = client.id_token_verifier();
+    // Accept ID tokens whose `aud` carries audiences in addition to our
+    // client_id. Several IdPs (e.g. Zitadel, which always adds the project_id;
+    // some Keycloak/Azure AD setups) emit multi-audience tokens. This is
+    // spec-compliant: OIDC Core §3.1.3.7 allows extra audiences. The default
+    // `openidconnect` verifier rejects any audience besides the client_id,
+    // which breaks login against those providers ("Invalid audiences: <x> is
+    // not a trusted audience"). The verifier still independently requires our
+    // own client_id to be present in `aud`, so a token minted for a different
+    // client is still rejected.
+    let verifier = client
+        .id_token_verifier()
+        .set_other_audience_verifier_fn(|_aud| true);
     let claims = match id_token.claims(&verifier, &Nonce::new(stored_nonce)) {
         Ok(c) => c,
         Err(e) => return crate::web::oidc_error_response("oidc id_token verify", &e),
     };
+
+    // Since we now accept additional audiences, restore the `azp` defense that
+    // OIDC Core §3.1.3.7 (5) mandates and that this crate does NOT implement
+    // (its README lists "verification of the azp claim" as unsupported): if the
+    // token carries an `azp` (authorized party) claim, it MUST equal our
+    // client_id. This rejects a multi-audience token that was actually issued
+    // for a *different* client but happens to also list ours. When `azp` is
+    // absent we fall back on the already-verified nonce binding plus the
+    // mandatory client_id-in-aud check, so IdPs that omit `azp` still work.
+    let azp = claims.authorized_party().map(|azp| azp.to_string());
+    if !azp_matches_client(azp.as_deref(), auth_config.oidc_client_id.as_deref()) {
+        // Routed through oidc_error_response like every other verification
+        // failure in this handler: it logs at error level and answers 500 with
+        // a generic body, so the rejection is visible to the operator without
+        // telling the caller which check it tripped.
+        return crate::web::oidc_error_response(
+            "oidc id_token azp",
+            &format!(
+                "authorized party {:?} does not match the configured client_id {:?}",
+                azp, auth_config.oidc_client_id
+            ),
+        );
+    }
 
     let subject = claims.subject().to_string();
     let email = claims
@@ -1303,34 +1390,42 @@ async fn find_or_create_oidc_user(
 
 // --- Helpers ---
 
-fn render_login_error(state: &AppState, error: &str) -> Response {
+fn render_login_error(state: &AppState, lang: &str, error_key: &str) -> Response {
     // Best-effort: try to show OIDC button even on error page
     let oidc_enabled = false; // Can't async here easily; login errors are local-auth only anyway
     let csrf_token = generate_csrf_token();
+    let error = crate::i18n::translate(lang, error_key, None);
     let tmpl = match state.templates.get_template("auth/login.html") {
         Ok(t) => t,
-        Err(_) => return Html(error.to_string()).into_response(),
+        Err(_) => return Html(error).into_response(),
     };
     let body = Html(
-        tmpl.render(minijinja::context! { error => error, oidc_enabled => oidc_enabled, csrf_token => csrf_token })
-            .unwrap_or_else(|_| error.to_string()),
+        tmpl.render(minijinja::context! { lang => lang, error => error, oidc_enabled => oidc_enabled, csrf_token => csrf_token })
+            .unwrap_or_else(|_| error.clone()),
     );
     ([("Set-Cookie", csrf_cookie_value(&csrf_token))], body).into_response()
 }
 
-fn render_register_error(state: &AppState, error: &str, auth_config: &AuthConfig) -> Response {
+fn render_register_error(
+    state: &AppState,
+    lang: &str,
+    error_key: &str,
+    auth_config: &AuthConfig,
+) -> Response {
     let csrf_token = generate_csrf_token();
+    let error = crate::i18n::translate(lang, error_key, None);
     let tmpl = match state.templates.get_template("auth/register.html") {
         Ok(t) => t,
-        Err(_) => return Html(error.to_string()).into_response(),
+        Err(_) => return Html(error).into_response(),
     };
     let body = Html(
         tmpl.render(minijinja::context! {
+            lang => lang,
             error => error,
             allowed_domains => auth_config.allowed_email_domains,
             csrf_token => csrf_token,
         })
-        .unwrap_or_else(|_| error.to_string()),
+        .unwrap_or_else(|_| error.clone()),
     );
     ([("Set-Cookie", csrf_cookie_value(&csrf_token))], body).into_response()
 }
@@ -1804,6 +1899,40 @@ mod tests {
         .await
         .unwrap();
         id
+    }
+
+    // --- azp verification (multi-audience ID tokens) ---
+
+    #[test]
+    fn azp_absent_is_accepted() {
+        // IdPs commonly omit azp; the nonce binding and the mandatory
+        // client_id-in-aud check still apply, so this must not break login.
+        assert!(azp_matches_client(None, Some("calrs")));
+        assert!(azp_matches_client(None, None));
+    }
+
+    #[test]
+    fn azp_matching_our_client_is_accepted() {
+        assert!(azp_matches_client(Some("calrs"), Some("calrs")));
+    }
+
+    #[test]
+    fn azp_for_another_client_is_rejected() {
+        // The case that matters: a multi-audience token minted for a different
+        // client that happens to list ours in aud.
+        assert!(!azp_matches_client(Some("other-app"), Some("calrs")));
+    }
+
+    #[test]
+    fn azp_without_a_configured_client_id_fails_closed() {
+        assert!(!azp_matches_client(Some("calrs"), None));
+    }
+
+    #[test]
+    fn azp_comparison_is_exact() {
+        assert!(!azp_matches_client(Some("calrs "), Some("calrs")));
+        assert!(!azp_matches_client(Some("CALRS"), Some("calrs")));
+        assert!(!azp_matches_client(Some("calrs-staging"), Some("calrs")));
     }
 
     // --- generate_username ---

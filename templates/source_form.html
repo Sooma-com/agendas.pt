@@ -1,6 +1,6 @@
 {% extends "dashboard_base.html" %}
 
-{% block title %}{% if editing %}Edit calendar source{% else %}Add calendar{% endif %} — Agendas.pt{% endblock %}
+{% block title %}{% if editing %}{{ t("source-form-title-edit") }}{% else %}{{ t("source-form-title-add") }}{% endif %} — Agendas.pt{% endblock %}
 
 {% block dashboard_content %}
 
@@ -15,18 +15,18 @@
   <form method="POST" {% if editing %}action="/dashboard/sources/{{ source_id }}/edit"{% endif %} style="margin-top: 1.25rem;">
     <div id="basic-auth-fields">
       <div class="form-group">
-        <label for="name">Display name</label>
-        <input type="text" id="name" name="name" value="{{ form_name }}" placeholder="My Calendar">
+        <label for="name">{{ t("source-form-name") }}</label>
+        <input type="text" id="name" name="name" value="{{ form_name }}" placeholder="{{ t('source-form-name-placeholder') }}">
       </div>
 
       <div class="form-grid-2">
         <div class="form-group">
-          <label for="username">Username</label>
+          <label for="username">{{ t("source-form-username") }}</label>
           <input type="text" id="username" name="username" value="{{ form_username }}" placeholder="alice">
         </div>
         <div class="form-group">
-          <label for="password">Password</label>
-          <input type="password" id="password" name="password" {% if not editing %}required{% endif %} placeholder="{% if editing %}Leave blank to keep existing{% else %}App password or account password{% endif %}">
+          <label for="password">{{ t("source-form-password") }}</label>
+          <input type="password" id="password" name="password" {% if not editing %}required{% endif %} placeholder="{% if editing %}{{ t('source-form-password-keep') }}{% else %}{{ t('source-form-password-placeholder') }}{% endif %}">
         </div>
       </div>
 
@@ -34,13 +34,13 @@
         <label style="display: flex; align-items: center; gap: 0.625rem; cursor: pointer; padding: 0.75rem; border: 1px solid var(--border); border-radius: var(--radius); transition: all 0.15s ease;">
           <input type="checkbox" name="no_test" style="accent-color: var(--accent); width: 1.125rem; height: 1.125rem;">
           <div>
-            <strong style="font-size: 0.925rem;">Skip connection test</strong>
-            <div style="color: var(--text-muted); font-size: 0.825rem;">Use this if the test hangs. You can test the connection later.</div>
+            <strong style="font-size: 0.925rem;">{{ t("source-form-skip-test") }}</strong>
+            <div style="color: var(--text-muted); font-size: 0.825rem;">{{ t("source-form-skip-test-help") }}</div>
           </div>
         </label>
       </div>
 
-      <button type="submit" class="btn" style="margin-top: 1.5rem;">{% if editing %}Save changes{% else %}Add calendar source{% endif %}</button>
+      <button type="submit" class="btn" style="margin-top: 1.5rem;">{% if editing %}{{ t("source-form-save") }}{% else %}{{ t("source-form-add") }}{% endif %}</button>
     </div>
   </form>
 </div>

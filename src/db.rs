@@ -288,6 +288,14 @@ pub async fn migrate(pool: &SqlitePool) -> Result<()> {
             "068_booking_unique_per_member",
             include_str!("../migrations/068_booking_unique_per_member.sql"),
         ),
+        (
+            "069_sms_notifications",
+            include_str!("../migrations/069_sms_notifications.sql"),
+        ),
+        (
+            "070_booking_horizon",
+            include_str!("../migrations/070_booking_horizon.sql"),
+        ),
     ];
 
     let mut applied_count = 0u32;
@@ -895,7 +903,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count.0, 68, "All 68 migrations should be tracked");
+        assert_eq!(count.0, 70, "All 70 migrations should be tracked");
     }
 
     #[tokio::test]
@@ -909,7 +917,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count.0, 68, "Still 68 migrations after second run");
+        assert_eq!(count.0, 70, "Still 70 migrations after second run");
     }
 
     #[tokio::test]

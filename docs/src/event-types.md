@@ -70,6 +70,18 @@ Whether a busy resource blocks a slot depends on the resource scheduling mode: i
 
 The **Required resources** section of the event type form is visible to global admins, and to team admins on team event types when their team is allowlisted for a resource. See [Shared Resources](./resources.md) for the full behavior, including the "all" vs "round-robin" scheduling modes.
 
+## SMS notifications
+
+Each event type decides whether the booking form asks the guest for a phone number, and whether it insists:
+
+| Mode | Booking form | Effect |
+|---|---|---|
+| **Off** (default) | No phone field | No SMS, ever |
+| **Optional** | Field shown, may be left empty | Guests who leave a number are texted when the booking is confirmed, moved, cancelled, or about to start |
+| **Required** | Field shown and enforced | The booking cannot be submitted without a number |
+
+The setting only appears when an SMS gateway is configured for the instance and you are permitted to change it: by default that means global admins only. See [SMS Notifications](./sms.md).
+
 ## Availability schedule
 
 Each event type has its own availability rules. By default: Monday–Friday, 09:00–17:00.
@@ -94,6 +106,22 @@ Enable **"One slot per day"** to show only the earliest available time each day.
 Enable **"Limit booking frequency"** to cap how many bookings can be made per time period. You can combine multiple limits — for example, max 2 per day AND 8 per week. Available periods: day, week, month, year. When a limit is reached, the booking form rejects new bookings for that period.
 
 Both settings are configured via toggle switches in the **Booking limits** card of the event type form.
+
+## Booking horizon
+
+**Booking horizon** caps how far into the future a guest may book, as a rolling window of days. A "Sales intro" might stay bookable 14 days ahead while an "Annual review" stays open indefinitely.
+
+The field lives in the **Buffers & notice** card of the event type form:
+
+| Value | Meaning |
+|---|---|
+| *(empty)* | No limit — guests can book arbitrarily far ahead. This is the default and the existing behaviour. |
+| `0` | Today only. |
+| `14` | Today plus the next 14 days, inclusive. |
+
+The window is measured in the event type's own timezone, so hosts either side of the date line get the day they expect. The month arrow on the booking page disappears once the next month starts past the horizon, and `calrs event-type slots` clamps its `--days` window to match.
+
+The limit is enforced when the booking is submitted, not just when slots are drawn, so a crafted request cannot book past it. Minimum notice and the horizon are independent: if minimum notice pushes the earliest bookable slot past the horizon, the event type simply has no bookable slots and the page shows its normal empty state.
 
 ## Calendar views
 
@@ -130,7 +158,8 @@ Available slots are computed by:
 4. Filtering out slots blocked by required [shared resources](./resources.md) (all mode: any busy resource blocks; round-robin mode: blocked only when every resource is busy)
 5. Applying buffer times (before and after each slot)
 6. Removing slots that violate minimum notice (too close to now)
-7. If "one slot per day" is enabled, keeping only the earliest slot per day
+7. Removing days past the booking horizon (too far ahead)
+8. If "one slot per day" is enabled, keeping only the earliest slot per day
 
 ```bash
 # View available slots for the next 7 days
