@@ -436,10 +436,21 @@ pub async fn run_reminder_loop(pool: SqlitePool, secret_key: [u8; 32]) {
             continue;
         }
 
-        let smtp_config = match crate::email::load_smtp_config(&pool, &secret_key).await {
-            Ok(Some(cfg)) => cfg,
-            _ => continue,
-        };
+        // SMS is delivered independently of email, so a deployment with SMS
+        // but no SMTP still gets its reminders out. Skip the batch only when
+        // neither channel can deliver anything.
+        let smtp_config = crate::email::load_smtp_config(&pool, &secret_key)
+            .await
+            .ok()
+            .flatten();
+        let sms_configured = crate::sms::load_config(&pool, &secret_key)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if smtp_config.is_none() && !sms_configured {
+            continue;
+        }
 
         for (
             bid,
@@ -499,13 +510,61 @@ pub async fn run_reminder_loop(pool: SqlitePool, secret_key: [u8; 32]) {
                     .map(|base| format!("{}/booking/cancel/{}", base.trim_end_matches('/'), t))
             });
 
-            let _ = crate::email::send_guest_reminder(
-                &smtp_config,
-                &details,
-                guest_cancel_url.as_deref(),
-            )
-            .await;
-            let _ = crate::email::send_host_reminder(&smtp_config, &details).await;
+            // Tracks whether any channel could actually carry this reminder.
+            // Stamping `reminder_sent_at` when neither could would silently
+            // swallow it, so an instance whose SMTP is missing keeps the
+            // booking pending until SMTP comes back, as it did before SMS.
+            let mut notified = false;
+
+            if let Some(smtp_config) = &smtp_config {
+                let _ = crate::email::send_guest_reminder(
+                    smtp_config,
+                    &details,
+                    guest_cancel_url.as_deref(),
+                )
+                .await;
+                let _ = crate::email::send_host_reminder(smtp_config, &details).await;
+                notified = true;
+            }
+
+            // Reminder SMS to the guest. Queried per booking rather than
+            // joined into `due` above: sqlx only derives FromRow for tuples up
+            // to 16 elements, and that one is already at the limit.
+            if sms_configured {
+                let sms_target: Option<(Option<String>, String)> = sqlx::query_as(
+                    "SELECT b.guest_phone, et.sms_phone_mode FROM bookings b
+                     JOIN event_types et ON et.id = b.event_type_id WHERE b.id = ?",
+                )
+                .bind(bid)
+                .fetch_optional(&pool)
+                .await
+                .unwrap_or(None);
+
+                if let Some((phone, phone_mode)) = sms_target {
+                    if let Some(ctx) = crate::sms::SmsContext::for_booking(
+                        &details,
+                        phone.as_deref(),
+                        crate::sms::collects_phone(&phone_mode),
+                    ) {
+                        crate::sms::notify_guest(
+                            &pool,
+                            &secret_key,
+                            crate::sms::SmsEvent::Reminder,
+                            ctx,
+                        )
+                        .await;
+                        notified = true;
+                    }
+                }
+            }
+
+            if !notified {
+                tracing::debug!(
+                    booking_id = %bid,
+                    "reminder deferred: no channel can deliver it yet"
+                );
+                continue;
+            }
 
             // Mark reminder as sent
             let _ =
@@ -1405,6 +1464,10 @@ pub async fn create_router(pool: SqlitePool, data_dir: PathBuf, secret_key: [u8;
         .route("/dashboard/admin/smtp", post(admin_update_smtp))
         .route("/dashboard/admin/smtp/test", post(admin_update_smtp_test))
         .route("/dashboard/admin/smtp/clear", post(admin_update_smtp_clear))
+        .route("/dashboard/admin/sms", post(admin_update_sms))
+        .route("/dashboard/admin/sms/test", post(admin_update_sms_test))
+        .route("/dashboard/admin/sms/clear", post(admin_update_sms_clear))
+        .route("/dashboard/admin/sms/policy", post(admin_update_sms_policy))
         .route("/dashboard/admin/jitsi", post(admin_update_jitsi))
         .route(
             "/dashboard/admin/meeting-webhook",
@@ -1471,6 +1534,10 @@ pub async fn create_router(pool: SqlitePool, data_dir: PathBuf, secret_key: [u8;
             "/fonts/inter-latin-ext.woff2",
             get(serve_font_inter_latin_ext),
         )
+        .route(
+            "/static/intl-tel-input/{file}",
+            get(serve_intl_tel_input_asset),
+        )
         // Group public routes
         .route("/team/{team_slug}", get(team_profile_page))
         .route("/team/{team_slug}/{slug}", get(show_group_slots))
@@ -1505,6 +1572,7 @@ pub async fn create_router(pool: SqlitePool, data_dir: PathBuf, secret_key: [u8;
             "/booking/cancel/{token}",
             get(guest_cancel_form).post(guest_cancel_booking),
         )
+        .route("/booking/ics/{token}", get(booking_ics))
         .route(
             "/booking/reschedule/{token}",
             get(guest_reschedule_slots).post(guest_reschedule_booking),
@@ -1787,6 +1855,7 @@ async fn dashboard(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(&auth_user, "overview"),
+            lang => auth_user.lang,
             user_name => user.name,
             user_email => user.email,
             user_role => user.role,
@@ -1810,8 +1879,10 @@ async fn dashboard(
 async fn dashboard_event_types(
     State(state): State<Arc<AppState>>,
     auth_user: crate::auth::AuthUser,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     let user = &auth_user.user;
+    let lang = crate::i18n::resolve(user.language.as_deref(), &headers);
 
     let event_types: Vec<(String, String, String, i32, bool, i32, i64, String)> = sqlx::query_as(
         "SELECT et.id, et.slug, et.title, et.duration_min, et.enabled, et.requires_confirmation,
@@ -1970,12 +2041,14 @@ async fn dashboard_event_types(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(&auth_user, "event-types"),
+            lang => auth_user.lang,
             username => user.username,
             all_event_types => all_et_ctx,
             has_any => !event_types.is_empty() || !team_event_types.is_empty(),
             can_create_team_et => can_create_team_et,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
+            lang => lang,
         })
         .unwrap_or_else(|e| internal_error_body("template render", &e)),
     )
@@ -2025,12 +2098,13 @@ async fn dashboard_bookings(
     .await
     .unwrap_or_default();
 
-    let upcoming_bookings: Vec<(String, String, String, String, String, String, i32, String, String, String)> =
+    let upcoming_bookings: Vec<(String, String, String, Option<String>, String, String, String, i32, String, String, String, String)> =
         sqlx::query_as(
-            "SELECT b.id, b.guest_name, b.guest_email, b.start_at, b.end_at, et.title, b.reschedule_by_host,
+            "SELECT b.id, b.guest_name, b.guest_email, b.guest_phone, b.start_at, b.end_at, et.title, b.reschedule_by_host,
                     COALESCE(NULLIF(et.timezone, ''), u.timezone) AS stored_tz,
                     COALESCE(NULLIF(b.guest_timezone, ''), 'UTC') AS guest_tz,
-                    COALESCE(r.name, '') AS resource_name
+                    COALESCE(r.name, '') AS resource_name,
+                    et.sms_phone_mode
          FROM bookings b
          JOIN event_types et ON et.id = b.event_type_id
          JOIN accounts a ON a.id = et.account_id
@@ -2117,13 +2191,27 @@ async fn dashboard_bookings(
     let bookings_ctx: Vec<minijinja::Value> = upcoming_bookings
         .iter()
         .map(
-            |(id, name, email, start, end, title, resched, stored_tz, guest_tz, resource_name)| {
+            |(
+                id,
+                name,
+                email,
+                phone,
+                start,
+                end,
+                title,
+                resched,
+                stored_tz,
+                guest_tz,
+                resource_name,
+                sms_phone_mode,
+            )| {
                 let (primary, secondary) =
                     format_booking_for_dashboard(start, end, stored_tz, host_tz, guest_tz);
                 context! {
                     id => id,
                     guest_name => name,
                     guest_email => email,
+                    guest_phone => if crate::sms::collects_phone(sms_phone_mode) { phone.as_deref().unwrap_or("") } else { "" },
                     start_at => primary,
                     start_at_guest => secondary,
                     event_title => title,
@@ -2139,6 +2227,7 @@ async fn dashboard_bookings(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(&auth_user, "bookings"),
+            lang => auth_user.lang,
             error_message => error_message,
             pending_bookings => pending_ctx,
             claimable_bookings => claimable_ctx,
@@ -2244,6 +2333,7 @@ async fn dashboard_teams(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(&auth_user, "teams"),
+            lang => auth_user.lang,
             teams => teams_ctx,
             is_admin => is_admin,
             impersonating => impersonating,
@@ -2297,6 +2387,18 @@ fn parse_optional_positive_int(s: &str) -> Option<i32> {
     }
 }
 
+/// Parse a day count where zero is meaningful (a booking horizon of 0 means
+/// "today only"). Blank, unparseable, or negative input stores NULL, which
+/// every horizon check treats as "no limit".
+fn parse_optional_day_count(s: &str) -> Option<i32> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        trimmed.parse::<i32>().ok().filter(|v| *v >= 0)
+    }
+}
+
 /// Convert a (value, unit) pair from the event type form into a minute count
 /// suitable for storage. Returns `None` when the value is blank, zero, or
 /// invalid (no restriction). Unit defaults to minutes if missing or unknown.
@@ -2335,7 +2437,7 @@ fn minutes_to_notice_form(min: Option<i32>) -> (i32, &'static str) {
     }
 }
 
-fn parse_dynamic_group_usernames(combined: &str) -> Result<Vec<String>, String> {
+fn parse_dynamic_group_usernames(combined: &str, lang: &str) -> Result<Vec<String>, String> {
     let mut seen = std::collections::HashSet::new();
     let unique: Vec<String> = combined
         .split('+')
@@ -2344,7 +2446,11 @@ fn parse_dynamic_group_usernames(combined: &str) -> Result<Vec<String>, String> 
         .filter(|s| seen.insert(s.clone()))
         .collect();
     if unique.len() < 2 {
-        return Err("Dynamic group links require at least two usernames.".to_string());
+        return Err(crate::i18n::translate(
+            lang,
+            "dynamic-group-min-usernames",
+            None,
+        ));
     }
     Ok(unique)
 }
@@ -2356,6 +2462,7 @@ fn parse_dynamic_group_usernames(combined: &str) -> Result<Vec<String>, String> 
 async fn validate_dynamic_group_users(
     pool: &SqlitePool,
     usernames: &[String],
+    lang: &str,
 ) -> Result<Vec<(String, String, String, String, Option<String>)>, String> {
     let mut users = Vec::with_capacity(usernames.len());
     for uname in usernames {
@@ -2367,12 +2474,9 @@ async fn validate_dynamic_group_users(
         .await
         .unwrap_or(None);
         match row {
-            None => return Err(format!("User '{}' not found.", uname)),
+            None => return Err(tr1(lang, "dynamic-group-user-not-found", "username", uname)),
             Some((_, _, _, _, _, false)) => {
-                return Err(format!(
-                    "User '{}' has not enabled dynamic group links.",
-                    uname
-                ))
+                return Err(tr1(lang, "dynamic-group-user-opted-out", "username", uname))
             }
             Some((id, username, name, email, avatar_path, _)) => {
                 users.push((id, username, name, email, avatar_path));
@@ -2400,7 +2504,7 @@ async fn show_team_form(
     State(state): State<Arc<AppState>>,
     admin: crate::auth::AdminUser,
 ) -> impl IntoResponse {
-    let user = &admin.0;
+    let user = &admin.user;
 
     // Fetch all enabled users
     let all_users: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
@@ -2444,6 +2548,7 @@ async fn show_team_form(
 
     Html(
         tmpl.render(context! {
+            lang => admin.lang,
             sidebar => admin_sidebar_context(user, "teams"),
             users => users_ctx,
             oidc_groups => if groups_ctx.is_empty() { None } else { Some(groups_ctx) },
@@ -2465,7 +2570,7 @@ async fn create_team(
     if let Err(resp) = verify_csrf_token(&headers, &form._csrf) {
         return resp;
     }
-    let user = &admin.0;
+    let user = &admin.user;
 
     let name = form.name.trim().to_string();
     let slug = form.slug.trim().to_lowercase();
@@ -2478,15 +2583,27 @@ async fn create_team(
 
     // Validate
     if name.is_empty() || slug.is_empty() {
-        return render_team_form_error(&state, user, "Name and slug are required.", &form)
-            .await
-            .into_response();
+        return render_team_form_error(
+            &state,
+            user,
+            admin.lang,
+            &crate::i18n::translate(admin.lang, "form-error-team-name-slug-required", None),
+            &form,
+        )
+        .await
+        .into_response();
     }
 
     if name.len() > 255 {
-        return render_team_form_error(&state, user, "Name must be at most 255 characters.", &form)
-            .await
-            .into_response();
+        return render_team_form_error(
+            &state,
+            user,
+            admin.lang,
+            &crate::i18n::translate(admin.lang, "form-error-team-name-length", None),
+            &form,
+        )
+        .await
+        .into_response();
     }
 
     if let Some(ref d) = description {
@@ -2494,7 +2611,8 @@ async fn create_team(
             return render_team_form_error(
                 &state,
                 user,
-                "Description must be at most 5000 characters.",
+                admin.lang,
+                &crate::i18n::translate(admin.lang, "form-error-team-description-length", None),
                 &form,
             )
             .await
@@ -2509,7 +2627,8 @@ async fn create_team(
         return render_team_form_error(
             &state,
             user,
-            "Slug must contain only lowercase letters, numbers, and dashes.",
+            admin.lang,
+            &crate::i18n::translate(admin.lang, "form-error-slug-charset", None),
             &form,
         )
         .await
@@ -2522,7 +2641,8 @@ async fn create_team(
         return render_team_form_error(
             &state,
             user,
-            "This slug is reserved. Please choose a different one.",
+            admin.lang,
+            &crate::i18n::translate(admin.lang, "form-error-slug-reserved", None),
             &form,
         )
         .await
@@ -2539,7 +2659,8 @@ async fn create_team(
         return render_team_form_error(
             &state,
             user,
-            "A team with this slug already exists.",
+            admin.lang,
+            &crate::i18n::translate(admin.lang, "form-error-team-slug-taken", None),
             &form,
         )
         .await
@@ -2627,6 +2748,7 @@ async fn create_team(
 async fn render_team_form_error(
     state: &AppState,
     user: &crate::models::User,
+    lang: &str,
     error: &str,
     form: &TeamForm,
 ) -> Html<String> {
@@ -2670,6 +2792,7 @@ async fn render_team_form_error(
 
     Html(
         tmpl.render(context! {
+            lang => lang,
             sidebar => admin_sidebar_context(user, "teams"),
             users => users_ctx,
             oidc_groups => if groups_ctx.is_empty() { None } else { Some(groups_ctx) },
@@ -2745,6 +2868,7 @@ async fn dashboard_organization(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(&auth_user, "organization"),
+            lang => auth_user.lang,
             event_types => ets_ctx,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
@@ -2852,6 +2976,7 @@ async fn dashboard_sources(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(&auth_user, "sources"),
+            lang => auth_user.lang,
             sources => sources_ctx,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
@@ -3938,7 +4063,11 @@ async fn team_settings_page(
     let user = &auth_user.user;
     let is_admin = user.role == "admin";
     if !is_admin && !is_team_admin(&state.pool, &user.id, &team_id).await {
-        return Html("Team not found or you are not a team admin.".to_string());
+        return Html(crate::i18n::translate(
+            auth_user.lang,
+            "error-team-not-found-or-not-admin",
+            None,
+        ));
     }
 
     let team: Option<(String, String, String, Option<String>, Option<String>, String, Option<String>)> =
@@ -3951,7 +4080,13 @@ async fn team_settings_page(
     let (tid, team_name, team_slug, description, avatar_path, visibility, invite_token) = match team
     {
         Some(t) => t,
-        None => return Html("Team not found.".to_string()),
+        None => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "error-team-not-found",
+                None,
+            ))
+        }
     };
 
     let members: Vec<(String, String, Option<String>, String, String)> = sqlx::query_as(
@@ -4091,6 +4226,7 @@ async fn team_settings_page(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(&auth_user, "teams"),
+            lang => auth_user.lang,
             team_id => tid,
             team_name => team_name,
             team_slug => team_slug,
@@ -4106,7 +4242,9 @@ async fn team_settings_page(
             all_users => all_users_ctx,
             oidc_groups => if groups_ctx.is_empty() { None } else { Some(groups_ctx) },
             linked_groups => linked_groups_ctx,
-            success => query.get("success").map(|_| "Settings saved."),
+            success => query
+                .get("success")
+                .map(|_| crate::i18n::translate(auth_user.lang, "settings-saved", None)),
         })
         .unwrap_or_else(|e| internal_error_body("template render", &e)),
     )
@@ -4543,6 +4681,7 @@ async fn cancel_booking(
 
     // Verify the booking belongs to this user and is confirmed or pending.
     // Pending bookings are "declined" (no CalDAV event was ever pushed); confirmed ones are "cancelled".
+    #[allow(clippy::type_complexity)]
     let booking: Option<(
         String,
         String,
@@ -4554,8 +4693,11 @@ async fn cancel_booking(
         String,
         String,
         String,
+        Option<String>,
+        String,
+        Option<String>,
     )> = sqlx::query_as(
-        "SELECT b.id, b.uid, b.guest_name, b.guest_email, b.start_at, b.end_at, et.title, et.id, COALESCE(b.guest_timezone, 'UTC'), b.status
+        "SELECT b.id, b.uid, b.guest_name, b.guest_email, b.start_at, b.end_at, et.title, et.id, COALESCE(b.guest_timezone, 'UTC'), b.status, b.guest_phone, et.sms_phone_mode, b.language
              FROM bookings b
              JOIN event_types et ON et.id = b.event_type_id
              JOIN accounts a ON a.id = et.account_id
@@ -4578,6 +4720,9 @@ async fn cancel_booking(
         et_id,
         guest_timezone,
         prev_status,
+        guest_phone,
+        sms_phone_mode,
+        guest_language,
     ) = match booking {
         Some(b) => b,
         None => return Redirect::to("/dashboard/bookings").into_response(),
@@ -4599,43 +4744,64 @@ async fn cancel_booking(
         resource_delete_booking(&state.pool, &state.secret_key, &uid).await;
     }
 
+    // Convert event-type-local stored times into the guest's tz; see #101.
+    // Computed once, outside the SMTP-only block, so SMS can use it too.
+    let stored_tz = get_host_tz(&state.pool, &et_id).await;
+    let guest_tz_parsed = guest_timezone.parse::<Tz>().unwrap_or(Tz::UTC);
+    let (date, start_time, end_time) =
+        booking_strings_in_guest_tz(&start_at, &end_at, stored_tz, guest_tz_parsed);
+    let reason = form.reason.filter(|r| !r.trim().is_empty());
+
+    // Built before the SMTP block so the SMS path can borrow the same strings:
+    // an SMS must never disagree with the email it accompanies.
+    let details = crate::email::CancellationDetails {
+        event_title,
+        date,
+        start_time,
+        end_time,
+        guest_name,
+        guest_email,
+        guest_timezone,
+        host_name: user.name.clone(),
+        host_email: user
+            .booking_email
+            .clone()
+            .unwrap_or_else(|| user.email.clone()),
+        uid,
+        reason,
+        cancelled_by_host: true,
+        guest_language,
+        host_timezone: stored_tz.name().to_string(),
+        ..Default::default()
+    };
+
     if let Ok(Some(smtp_config)) =
         crate::email::load_smtp_config(&state.pool, &state.secret_key).await
     {
-        // Convert event-type-local stored times into the guest's tz; see #101.
-        let stored_tz = get_host_tz(&state.pool, &et_id).await;
-        let guest_tz_parsed = guest_timezone.parse::<Tz>().unwrap_or(Tz::UTC);
-        let (date, start_time, end_time) =
-            booking_strings_in_guest_tz(&start_at, &end_at, stored_tz, guest_tz_parsed);
-
-        let reason = form.reason.filter(|r| !r.trim().is_empty());
-
-        let details = crate::email::CancellationDetails {
-            event_title: event_title.clone(),
-            date: date.clone(),
-            start_time: start_time.clone(),
-            end_time: end_time.clone(),
-            guest_name,
-            guest_email,
-            guest_timezone,
-            host_name: user.name.clone(),
-            host_email: user
-                .booking_email
-                .clone()
-                .unwrap_or_else(|| user.email.clone()),
-            uid,
-            reason,
-            cancelled_by_host: true,
-            host_timezone: stored_tz.name().to_string(),
-            ..Default::default()
-        };
-
         if was_pending {
             let _ = crate::email::send_guest_decline_notice(&smtp_config, &details).await;
         } else {
             let _ = crate::email::send_guest_cancellation(&smtp_config, &details).await;
             let _ = crate::email::send_host_cancellation(&smtp_config, &details).await;
         }
+    }
+
+    // Cancellation SMS to the guest, independent of SMTP. Declines
+    // (pending -> declined) get the same "cancelled" wording as a confirmed
+    // cancellation: the guest never had a confirmed slot to begin with, so the
+    // distinction doesn't matter to them.
+    if let Some(ctx) = crate::sms::SmsContext::for_cancellation(
+        &details,
+        guest_phone.as_deref(),
+        crate::sms::collects_phone(&sms_phone_mode),
+    ) {
+        crate::sms::notify_guest(
+            &state.pool,
+            &state.secret_key,
+            crate::sms::SmsEvent::Cancelled,
+            ctx,
+        )
+        .await;
     }
 
     Redirect::to("/dashboard/bookings").into_response()
@@ -4773,6 +4939,22 @@ async fn confirm_booking(
     let (date, start_time, end_time) =
         booking_strings_in_guest_tz(&start_at, &end_at, stored_tz, guest_tz_parsed);
 
+    // The organizer belongs to the booking, not to whoever clicked approve:
+    // on a team event type the approver is often the owner while the event
+    // lives on the assigned member's calendar. Writing the approver here would
+    // pin the wrong ORGANIZER and make every later reschedule 403 against
+    // Google CalDAV. See `booking_host_identity`.
+    let (host_name, host_email) = booking_host_identity(&state.pool, &uid)
+        .await
+        .unwrap_or_else(|| {
+            (
+                user.name.clone(),
+                user.booking_email
+                    .clone()
+                    .unwrap_or_else(|| user.email.clone()),
+            )
+        });
+
     let details = crate::email::BookingDetails {
         event_title,
         date,
@@ -4781,11 +4963,8 @@ async fn confirm_booking(
         guest_name,
         guest_email,
         guest_timezone,
-        host_name: user.name.clone(),
-        host_email: user
-            .booking_email
-            .clone()
-            .unwrap_or_else(|| user.email.clone()),
+        host_name,
+        host_email,
         uid: uid.clone(),
         notes: None,
         location: location_display,
@@ -4870,6 +5049,7 @@ struct EventTypeForm {
     #[serde(default)]
     min_notice_min: String,
     requires_confirmation: Option<String>, // checkbox: "on" or absent
+    sms_phone_mode: Option<String>,        // checkbox: "on" or absent
     visibility: Option<String>,            // "public", "internal", or "private"
     location_type: Option<String>, // "link", "phone", "in_person", "custom", "jitsi_auto", "webhook_auto"
     location_value: Option<String>,
@@ -4926,6 +5106,10 @@ struct EventTypeForm {
     reschedule_notice_value: String,
     #[serde(default)]
     reschedule_notice_unit: String,
+    // Rolling booking horizon in days: how far ahead a guest may book. Blank
+    // stores NULL (no limit); 0 means today only.
+    #[serde(default)]
+    booking_horizon_days: String,
 }
 
 /// Template context for the "Required resources" section of the event type
@@ -5204,6 +5388,7 @@ async fn new_event_type_form(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(&auth_user, "event-types"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
             editing => false,
@@ -5216,6 +5401,7 @@ async fn new_event_type_form(
             selected_calendar_ids => "",
             resources_all => resources_all,
             can_manage_resources => auth_user.user.role == "admin",
+            can_enable_sms => can_enable_sms(&state.pool, &auth_user.user).await,
             selected_resource_ids => selected_resource_ids,
             resource_scheduling_mode => resource_scheduling_mode,
             form_title => "",
@@ -5243,6 +5429,7 @@ async fn new_event_type_form(
             form_cancel_notice_unit => "minutes",
             form_reschedule_notice_value => 0,
             form_reschedule_notice_unit => "minutes",
+            form_booking_horizon_days => "",
             tz_options => common_timezones_with(&user.timezone)
                 .iter()
                 .map(|(iana, label)| context! { value => iana, label => label })
@@ -5499,7 +5686,7 @@ async fn create_event_type(
         return render_event_type_form_error(
             &state,
             &auth_user,
-            "Title is required to generate a slug.",
+            &crate::i18n::translate(auth_user.lang, "form-error-title-required", None),
             &form,
             false,
         )
@@ -5533,7 +5720,7 @@ async fn create_event_type(
         return render_event_type_form_error(
             &state,
             &auth_user,
-            "An event type with this slug already exists.",
+            &crate::i18n::translate(auth_user.lang, "form-error-event-type-slug-taken", None),
             &form,
             false,
         )
@@ -5543,6 +5730,8 @@ async fn create_event_type(
 
     let et_id = uuid::Uuid::new_v4().to_string();
     let requires_confirmation = form.requires_confirmation.as_deref() == Some("on");
+    let sms_phone_mode =
+        resolve_phone_mode(&state.pool, user, form.sms_phone_mode.as_deref(), None).await;
 
     let location_type = form.location_type.as_deref().unwrap_or("link");
     let location_value = form
@@ -5558,7 +5747,7 @@ async fn create_event_type(
         return render_event_type_form_error(
             &state,
             &auth_user,
-            "Location details are required (e.g. a video call link, phone number, or address).",
+            &crate::i18n::translate(auth_user.lang, "form-error-location-required", None),
             &form,
             false,
         )
@@ -5573,7 +5762,7 @@ async fn create_event_type(
             return render_event_type_form_error(
                 &state,
                 &auth_user,
-                "You are not a team admin of this team.",
+                &crate::i18n::translate(auth_user.lang, "form-error-not-team-admin", None),
                 &form,
                 false,
             )
@@ -5608,6 +5797,7 @@ async fn create_event_type(
         parse_notice_to_minutes(&form.cancel_notice_value, &form.cancel_notice_unit);
     let reschedule_notice_min =
         parse_notice_to_minutes(&form.reschedule_notice_value, &form.reschedule_notice_unit);
+    let booking_horizon_days = parse_optional_day_count(&form.booking_horizon_days);
 
     let meeting_pattern_override = form
         .meeting_pattern_override
@@ -5618,8 +5808,8 @@ async fn create_event_type(
 
     let (default_lang, active_langs) = user_content_langs(user);
     let _ = sqlx::query(
-        "INSERT INTO event_types (id, account_id, slug, title, description, default_lang, duration_min, slot_interval_min, buffer_before, buffer_after, min_notice_min, requires_confirmation, location_type, location_value, team_id, created_by_user_id, reminder_minutes, visibility, max_additional_guests, default_calendar_view, first_slot_only, timezone, cancel_notice_min, reschedule_notice_min, meeting_pattern_override, follow_default_availability)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO event_types (id, account_id, slug, title, description, default_lang, duration_min, slot_interval_min, buffer_before, buffer_after, min_notice_min, requires_confirmation, location_type, location_value, team_id, created_by_user_id, reminder_minutes, visibility, max_additional_guests, default_calendar_view, first_slot_only, timezone, cancel_notice_min, reschedule_notice_min, meeting_pattern_override, follow_default_availability, sms_phone_mode, booking_horizon_days)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&et_id)
     .bind(&account_id)
@@ -5647,6 +5837,8 @@ async fn create_event_type(
     .bind(reschedule_notice_min)
     .bind(&meeting_pattern_override)
     .bind(follow_default as i32)
+    .bind(&sms_phone_mode)
+    .bind(booking_horizon_days)
     .execute(&state.pool)
     .await;
 
@@ -5792,7 +5984,13 @@ async fn edit_event_type_form(
         team_id,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()),
+        None => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "error-event-type-not-found",
+                None,
+            ))
+        }
     };
 
     let slot_interval: Option<i32> =
@@ -5848,6 +6046,11 @@ async fn edit_event_type_form(
         minutes_to_notice_form(cancel_notice_min);
     let (form_reschedule_notice_value, form_reschedule_notice_unit) =
         minutes_to_notice_form(reschedule_notice_min);
+    // Blank renders as "no limit"; 0 is a real value meaning "today only".
+    let form_booking_horizon_days = get_booking_horizon(&state.pool, &et_id)
+        .await
+        .map(|v| v.to_string())
+        .unwrap_or_default();
 
     let meeting_pattern_override: Option<String> = sqlx::query_scalar::<_, Option<String>>(
         "SELECT meeting_pattern_override FROM event_types WHERE id = ?",
@@ -6098,6 +6301,7 @@ async fn edit_event_type_form(
             selected_calendar_ids => selected_calendar_ids,
             resources_all => resources_all,
             can_manage_resources => auth_user.user.role == "admin",
+            can_enable_sms => can_enable_sms(&state.pool, &auth_user.user).await,
             selected_resource_ids => selected_resource_ids2,
             resource_scheduling_mode => resource_scheduling_mode,
             form_title => et_title,
@@ -6109,6 +6313,14 @@ async fn edit_event_type_form(
             form_buffer_after => buf_after,
             form_min_notice => min_notice,
             form_requires_confirmation => requires_conf != 0,
+            form_sms_phone_mode => sqlx::query_scalar::<_, String>(
+                "SELECT sms_phone_mode FROM event_types WHERE id = ?",
+            )
+            .bind(&et_id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None)
+            .unwrap_or_else(|| crate::sms::phone_mode::OFF.to_string()),
             form_visibility => visibility,
             form_location_type => loc_type,
             form_location_value => loc_value.unwrap_or_default(),
@@ -6129,6 +6341,7 @@ async fn edit_event_type_form(
             form_cancel_notice_unit => form_cancel_notice_unit,
             form_reschedule_notice_value => form_reschedule_notice_value,
             form_reschedule_notice_unit => form_reschedule_notice_unit,
+            form_booking_horizon_days => form_booking_horizon_days,
             tz_options => common_timezones_with(&form_timezone)
                 .iter()
                 .map(|(iana, label)| context! { value => iana, label => label })
@@ -6141,6 +6354,7 @@ async fn edit_event_type_form(
             dg_eligible_users => dg_eligible_ctx,
             error => "",
             sidebar => sidebar_context(&auth_user, "event-types"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
         })
@@ -6179,6 +6393,13 @@ async fn update_event_type(
 
     let new_slug = form.slug.trim().to_lowercase().replace(' ', "-");
     let requires_confirmation = form.requires_confirmation.as_deref() == Some("on");
+    let sms_phone_mode = resolve_phone_mode(
+        &state.pool,
+        user,
+        form.sms_phone_mode.as_deref(),
+        Some(&et_id),
+    )
+    .await;
     let visibility = match form.visibility.as_deref().unwrap_or("public") {
         v @ ("public" | "internal" | "private") => v.to_string(),
         _ => "public".to_string(),
@@ -6198,7 +6419,7 @@ async fn update_event_type(
             return render_event_type_form_error(
                 &state,
                 &auth_user,
-                "An event type with this slug already exists.",
+                &crate::i18n::translate(auth_user.lang, "form-error-event-type-slug-taken", None),
                 &form,
                 true,
             )
@@ -6221,7 +6442,7 @@ async fn update_event_type(
         return render_event_type_form_error(
             &state,
             &auth_user,
-            "Location details are required (e.g. a video call link, phone number, or address).",
+            &crate::i18n::translate(auth_user.lang, "form-error-location-required", None),
             &form,
             true,
         )
@@ -6248,6 +6469,7 @@ async fn update_event_type(
         parse_notice_to_minutes(&form.cancel_notice_value, &form.cancel_notice_unit);
     let reschedule_notice_min =
         parse_notice_to_minutes(&form.reschedule_notice_value, &form.reschedule_notice_unit);
+    let booking_horizon_days = parse_optional_day_count(&form.booking_horizon_days);
 
     let meeting_pattern_override = form
         .meeting_pattern_override
@@ -6257,7 +6479,7 @@ async fn update_event_type(
         .map(str::to_string);
 
     let _ = sqlx::query(
-        "UPDATE event_types SET slug = ?, title = ?, description = ?, duration_min = ?, slot_interval_min = ?, buffer_before = ?, buffer_after = ?, min_notice_min = ?, requires_confirmation = ?, location_type = ?, location_value = ?, reminder_minutes = ?, visibility = ?, max_additional_guests = ?, scheduling_mode = ?, default_calendar_view = ?, first_slot_only = ?, timezone = ?, cancel_notice_min = ?, reschedule_notice_min = ?, meeting_pattern_override = ? WHERE id = ?",
+        "UPDATE event_types SET slug = ?, title = ?, description = ?, duration_min = ?, slot_interval_min = ?, buffer_before = ?, buffer_after = ?, min_notice_min = ?, requires_confirmation = ?, location_type = ?, location_value = ?, reminder_minutes = ?, visibility = ?, max_additional_guests = ?, scheduling_mode = ?, default_calendar_view = ?, first_slot_only = ?, timezone = ?, cancel_notice_min = ?, reschedule_notice_min = ?, meeting_pattern_override = ?, sms_phone_mode = ?, booking_horizon_days = ? WHERE id = ?",
     )
     .bind(&new_slug)
     .bind(form.title.trim())
@@ -6280,6 +6502,8 @@ async fn update_event_type(
     .bind(cancel_notice_min)
     .bind(reschedule_notice_min)
     .bind(&meeting_pattern_override)
+    .bind(&sms_phone_mode)
+    .bind(booking_horizon_days)
     .bind(&et_id)
     .execute(&state.pool)
     .await;
@@ -6647,6 +6871,7 @@ async fn new_source_form(
             form_username => "",
             error => "",
             sidebar => sidebar_context(&auth_user, "sources"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
         })
@@ -6678,7 +6903,7 @@ async fn create_source(
             return render_source_form_error(
                 &state,
                 &auth_user,
-                "No scheduling account found. Please contact an administrator.",
+                &crate::i18n::translate(auth_user.lang, "form-error-no-account", None),
                 &form,
             )
             .into_response()
@@ -6692,8 +6917,13 @@ async fn create_source(
     let name = form.name.trim().to_string();
 
     if username.is_empty() || name.is_empty() || form.password.is_empty() {
-        return render_source_form_error(&state, &auth_user, "All fields are required.", &form)
-            .into_response();
+        return render_source_form_error(
+            &state,
+            &auth_user,
+            &crate::i18n::translate(auth_user.lang, "form-error-all-fields-required", None),
+            &form,
+        )
+        .into_response();
     }
 
     // Validate URL against SSRF (HTTPS-only, no private targets) for both
@@ -6717,7 +6947,12 @@ async fn create_source(
         match client.check_connection().await {
             Ok(_) => {} // fine, even if features not explicitly advertised
             Err(e) => {
-                let msg = format!("Connection failed: {}. Check the URL and credentials, or check \"Skip connection test\" to save anyway.", e);
+                let msg = tr1(
+                    auth_user.lang,
+                    "form-error-connection-failed",
+                    "error",
+                    &e.to_string(),
+                );
                 return render_source_form_error(&state, &auth_user, &msg, &form).into_response();
             }
         }
@@ -6726,7 +6961,14 @@ async fn create_source(
     let id = uuid::Uuid::new_v4().to_string();
     let password_enc = match crate::crypto::encrypt_password(&state.secret_key, &form.password) {
         Ok(enc) => enc,
-        Err(_) => return Html("Encryption error.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "form-error-encryption",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     let _ = sqlx::query(
@@ -6788,6 +7030,7 @@ fn render_source_form_error(
             form_username => form.username.as_str(),
             error => error,
             sidebar => sidebar_context(auth_user, "sources"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
         })
@@ -6819,6 +7062,7 @@ fn render_source_edit_form(
             form_username => username,
             error => error,
             sidebar => sidebar_context(auth_user, "sources"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
         })
@@ -6833,8 +7077,8 @@ async fn edit_source_form(
 ) -> impl IntoResponse {
     let user = &auth_user.user;
     // Verify ownership and load current values.
-    let source: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT cs.name, cs.url, cs.username
+    let source: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT cs.name, cs.url, cs.username, cs.auth_type
          FROM caldav_sources cs
          JOIN accounts a ON a.id = cs.account_id
          WHERE cs.id = ? AND a.user_id = ?",
@@ -6845,10 +7089,16 @@ async fn edit_source_form(
     .await
     .unwrap_or(None);
 
-    let (name, url, username) = match source {
+    let (name, url, username, auth_type) = match source {
         Some(s) => s,
         None => return Redirect::to("/dashboard/sources").into_response(),
     };
+
+    // OAuth2 sources can't be edited via the basic-auth form; the only
+    // useful "edit" is re-running the consent flow.
+    if auth_type.as_deref() == Some("oauth2") {
+        return Redirect::to("/dashboard/sources").into_response();
+    }
 
     render_source_edit_form(&state, &auth_user, &source_id, &name, &url, &username, "")
         .into_response()
@@ -6867,11 +7117,11 @@ async fn update_source(
     let user = &auth_user.user;
 
     // Confirm the source belongs to this user and grab the existing password
-    // (fallback when the form leaves it blank) and URL (the DAV URL is no
-    // longer editable in the form — it's fixed to Sooma's hosting — so we keep
-    // whatever the source already has).
-    let existing: Option<(String, String)> = sqlx::query_as(
-        "SELECT cs.password_enc, cs.url
+    // (fallback when the form leaves it blank), the stored URL (the DAV URL is
+    // not editable in the form - it is fixed to Sooma hosting), and auth_type
+    // so OAuth2 sources can be rejected.
+    let existing: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT cs.password_enc, cs.url, cs.auth_type
          FROM caldav_sources cs
          JOIN accounts a ON a.id = cs.account_id
          WHERE cs.id = ? AND a.user_id = ?",
@@ -6882,10 +7132,16 @@ async fn update_source(
     .await
     .unwrap_or(None);
 
-    let (existing_password_enc, url) = match existing {
+    let (existing_password_enc, url, auth_type) = match existing {
         Some(t) => t,
         None => return Redirect::to("/dashboard/sources").into_response(),
     };
+
+    // OAuth2 sources do not have a password to decrypt and cannot be reached
+    // with basic auth - reject the update outright.
+    if auth_type.as_deref() == Some("oauth2") {
+        return Redirect::to("/dashboard/sources").into_response();
+    }
 
     let username = form.username.trim().to_string();
     let name = form.name.trim().to_string();
@@ -6927,7 +7183,12 @@ async fn update_source(
         match crate::crypto::decrypt_password(&state.secret_key, &existing_password_enc) {
             Ok(p) => p,
             Err(_) => {
-                return Html("Failed to decrypt stored credentials.".to_string()).into_response()
+                return Html(crate::i18n::translate(
+                    auth_user.lang,
+                    "error-decrypt-failed",
+                    None,
+                ))
+                .into_response()
             }
         }
     };
@@ -6948,7 +7209,14 @@ async fn update_source(
         let new_enc = match crate::crypto::encrypt_password(&state.secret_key, &plaintext_password)
         {
             Ok(enc) => enc,
-            Err(_) => return Html("Encryption error.".to_string()).into_response(),
+            Err(_) => {
+                return Html(crate::i18n::translate(
+                    auth_user.lang,
+                    "form-error-encryption",
+                    None,
+                ))
+                .into_response()
+            }
         };
         let _ = sqlx::query(
             "UPDATE caldav_sources SET name = ?, url = ?, username = ?, password_enc = ? WHERE id = ?",
@@ -7052,7 +7320,14 @@ async fn test_source(
         provider_type,
     ) = match source {
         Some(s) => s,
-        None => return Html("Source not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "error-source-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     let label = crate::providers::factory::label(&provider_type);
@@ -7064,12 +7339,21 @@ async fn test_source(
             Some(enc) => match crate::crypto::decrypt_password(&state.secret_key, enc) {
                 Ok(p) => p,
                 Err(_) => {
-                    return Html("Failed to decrypt stored credentials.".to_string())
-                        .into_response()
+                    return Html(crate::i18n::translate(
+                        auth_user.lang,
+                        "error-decrypt-failed",
+                        None,
+                    ))
+                    .into_response()
                 }
             },
             None => {
-                return Html("Source has no stored password.".to_string()).into_response();
+                return Html(crate::i18n::translate(
+                    auth_user.lang,
+                    "error-source-no-password",
+                    None,
+                ))
+                .into_response();
             }
         };
         match crate::providers::build_provider(&provider_type, &url, &username, &password) {
@@ -7099,7 +7383,12 @@ async fn test_source(
         {
             Ok(c) => c,
             Err(_) => {
-                return Html("Failed to decrypt stored credentials.".to_string()).into_response()
+                return Html(crate::i18n::translate(
+                    auth_user.lang,
+                    "error-decrypt-failed",
+                    None,
+                ))
+                .into_response()
             }
         };
         match client.check_connection().await {
@@ -7128,6 +7417,7 @@ async fn test_source(
         tmpl.render(context! {
             result => result,
             sidebar => sidebar_context(&auth_user, "sources"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
         })
@@ -7293,7 +7583,14 @@ async fn force_sync_source(
         provider_type,
     ) = match source {
         Some(s) => s,
-        None => return Html("Source not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "error-source-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     // Clear sync tokens to force a full fetch (same as `calrs sync --full`)
@@ -7373,7 +7670,14 @@ async fn sync_source(
         provider_type,
     ) = match source {
         Some(s) => s,
-        None => return Html("Source not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "error-source-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     tracing::info!(source_id = %sid, "calendar sync triggered from dashboard");
@@ -7436,6 +7740,7 @@ fn render_sync_result(
             result => messages.join("\n"),
             source_name => source_name,
             sidebar => sidebar_context(auth_user, "sources"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
         })
@@ -7508,6 +7813,7 @@ async fn setup_write_calendar(
 
     Html(
         tmpl.render(context! {
+            lang => auth_user.lang,
             source_id => source_id,
             source_name => source_name,
             calendars => cal_values,
@@ -7624,6 +7930,7 @@ async fn render_event_type_form_error(
         tmpl.render(context! {
             resources_all => resources_all,
             can_manage_resources => auth_user.user.role == "admin",
+            can_enable_sms => can_enable_sms(&state.pool, &auth_user.user).await,
             selected_resource_ids => form.resource_ids.clone().unwrap_or_default(),
             resource_scheduling_mode => form.resource_scheduling_mode.as_deref().unwrap_or("all"),
             editing => editing,
@@ -7639,6 +7946,7 @@ async fn render_event_type_form_error(
             form_buffer_after => parse_int_field(&form.buffer_after, 0),
             form_min_notice => parse_int_field(&form.min_notice_min, 60),
             form_requires_confirmation => form.requires_confirmation.as_deref() == Some("on"),
+            form_sms_phone_mode => crate::sms::phone_mode::parse(form.sms_phone_mode.as_deref().unwrap_or("")),
             form_visibility => form.visibility.as_deref().unwrap_or("public"),
             form_location_type => form.location_type.as_deref().unwrap_or("link"),
             form_location_value => form.location_value.as_deref().unwrap_or(""),
@@ -7665,12 +7973,16 @@ async fn render_event_type_form_error(
                 "days" => "days",
                 _ => "minutes",
             },
+            // Preserve what the user typed, so a validation error doesn't
+            // silently blank the horizon back to "no limit".
+            form_booking_horizon_days => form.booking_horizon_days.trim(),
             tz_options => common_timezones_with(form.timezone.as_deref().unwrap_or(&auth_user.user.timezone))
                 .iter()
                 .map(|(iana, label)| context! { value => iana, label => label })
                 .collect::<Vec<_>>(),
             error => error,
             sidebar => sidebar_context(auth_user, "event-types"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
         })
@@ -7807,7 +8119,14 @@ async fn render_invite_management(
 
     let (et_id, et_title, et_slug, team_slug, username, owner_name, visibility) = match et {
         Some(e) => e,
-        None => return Html("Private event type not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "error-private-event-type-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     // Internal event types: any authenticated user can issue invites — that's
@@ -7816,7 +8135,12 @@ async fn render_invite_management(
     // team admin only).
     if visibility == "private" && !can_manage_event_type(&state.pool, &auth_user.user, &et_id).await
     {
-        return Html("Access denied.".to_string()).into_response();
+        return Html(crate::i18n::translate(
+            auth_user.lang,
+            "error-access-denied",
+            None,
+        ))
+        .into_response();
     }
 
     let invites: Vec<(String, String, String, String, Option<String>, Option<String>, i32, i32, String, String)> = sqlx::query_as(
@@ -7892,6 +8216,7 @@ async fn render_invite_management(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(auth_user, "event-types"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
             event_type_id => et_id,
@@ -8263,6 +8588,7 @@ async fn overrides_page(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(&auth_user, "event-types"),
+            lang => auth_user.lang,
             event_type_title => et_title,
             event_type_slug => slug,
             overrides => overrides_ctx,
@@ -8447,6 +8773,7 @@ async fn embed_page(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(&auth_user, "event-types"),
+            lang => auth_user.lang,
             event_type_title => et_title,
             event_type_slug => et_slug,
             cal_path => cal_path,
@@ -8505,7 +8832,12 @@ async fn group_embed_page(
     let is_admin = user.role == "admin";
 
     if !is_admin && !is_team_admin(&state.pool, &user.id, &team_id).await {
-        return Html("You are not a team admin of this team.".to_string()).into_response();
+        return Html(crate::i18n::translate(
+            auth_user.lang,
+            "form-error-not-team-admin",
+            None,
+        ))
+        .into_response();
     }
 
     let et: Option<(String, String, String, String, String, String)> = sqlx::query_as(
@@ -8542,6 +8874,7 @@ async fn group_embed_page(
     Html(
         tmpl.render(context! {
             sidebar => sidebar_context(&auth_user, "event-types"),
+            lang => auth_user.lang,
             event_type_title => et_title,
             event_type_slug => et_slug,
             cal_path => cal_path,
@@ -8635,6 +8968,7 @@ async fn new_group_event_type_form(
             teams => groups_ctx,
             resources_all => resources_all,
             can_manage_resources => auth_user.user.role == "admin",
+            can_enable_sms => can_enable_sms(&state.pool, &auth_user.user).await,
             selected_resource_ids => selected_resource_ids,
             resource_scheduling_mode => resource_scheduling_mode,
             form_team_id => groups.first().map(|(id, _)| id.as_str()).unwrap_or(""),
@@ -8654,6 +8988,7 @@ async fn new_group_event_type_form(
             form_default_calendar_view => "month",
             form_first_slot_only => false,
             form_frequency_limits => "",
+            form_booking_horizon_days => "",
             form_timezone => &user.timezone,
             tz_options => common_timezones_with(&user.timezone)
                 .iter()
@@ -8663,6 +8998,7 @@ async fn new_group_event_type_form(
             selected_watcher_team_ids => "",
             error => "",
             sidebar => sidebar_context(&auth_user, "event-types"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
         })
@@ -8690,7 +9026,12 @@ async fn create_group_event_type(
 
     // Only team admins (and global admins) can create team event types
     if !is_admin && !is_team_admin(&state.pool, &user.id, &team_id).await {
-        return Html("You are not a team admin of this team.".to_string()).into_response();
+        return Html(crate::i18n::translate(
+            auth_user.lang,
+            "form-error-not-team-admin",
+            None,
+        ))
+        .into_response();
     }
 
     // Find the user's account
@@ -8725,7 +9066,12 @@ async fn create_group_event_type(
         slug = slug.trim_matches('-').to_string();
     }
     if slug.is_empty() {
-        return Html("Title is required to generate a slug.".to_string()).into_response();
+        return Html(crate::i18n::translate(
+            auth_user.lang,
+            "form-error-title-required",
+            None,
+        ))
+        .into_response();
     }
 
     // Check uniqueness within the team
@@ -8738,12 +9084,18 @@ async fn create_group_event_type(
             .unwrap_or(None);
 
     if existing.is_some() {
-        return Html("An event type with this slug already exists in this team.".to_string())
-            .into_response();
+        return Html(crate::i18n::translate(
+            auth_user.lang,
+            "form-error-event-type-slug-taken-team",
+            None,
+        ))
+        .into_response();
     }
 
     let et_id = uuid::Uuid::new_v4().to_string();
     let requires_confirmation = form.requires_confirmation.as_deref() == Some("on");
+    let sms_phone_mode =
+        resolve_phone_mode(&state.pool, user, form.sms_phone_mode.as_deref(), None).await;
     let location_type = form.location_type.as_deref().unwrap_or("link");
     let location_value = form
         .location_value
@@ -8760,7 +9112,7 @@ async fn create_group_event_type(
         return render_event_type_form_error(
             &state,
             &auth_user,
-            "Location details are required (e.g. a video call link, phone number, or address).",
+            &crate::i18n::translate(auth_user.lang, "form-error-location-required", None),
             &form,
             false,
         )
@@ -8779,6 +9131,7 @@ async fn create_group_event_type(
         parse_notice_to_minutes(&form.cancel_notice_value, &form.cancel_notice_unit);
     let reschedule_notice_min =
         parse_notice_to_minutes(&form.reschedule_notice_value, &form.reschedule_notice_unit);
+    let booking_horizon_days = parse_optional_day_count(&form.booking_horizon_days);
 
     let meeting_pattern_override = form
         .meeting_pattern_override
@@ -8789,8 +9142,8 @@ async fn create_group_event_type(
 
     let (default_lang, active_langs) = user_content_langs(user);
     let _ = sqlx::query(
-        "INSERT INTO event_types (id, account_id, slug, title, description, default_lang, duration_min, slot_interval_min, buffer_before, buffer_after, min_notice_min, requires_confirmation, location_type, location_value, team_id, created_by_user_id, default_calendar_view, first_slot_only, timezone, cancel_notice_min, reschedule_notice_min, meeting_pattern_override)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO event_types (id, account_id, slug, title, description, default_lang, duration_min, slot_interval_min, buffer_before, buffer_after, min_notice_min, requires_confirmation, location_type, location_value, team_id, created_by_user_id, default_calendar_view, first_slot_only, timezone, cancel_notice_min, reschedule_notice_min, meeting_pattern_override, sms_phone_mode, booking_horizon_days)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&et_id)
     .bind(&account_id)
@@ -8814,6 +9167,8 @@ async fn create_group_event_type(
     .bind(cancel_notice_min)
     .bind(reschedule_notice_min)
     .bind(&meeting_pattern_override)
+    .bind(&sms_phone_mode)
+    .bind(booking_horizon_days)
     .execute(&state.pool)
     .await;
 
@@ -8953,7 +9308,13 @@ async fn edit_group_event_type_form(
         scheduling_mode,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()),
+        None => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "error-event-type-not-found",
+                None,
+            ))
+        }
     };
 
     let slot_interval: Option<i32> =
@@ -9009,6 +9370,11 @@ async fn edit_group_event_type_form(
         minutes_to_notice_form(cancel_notice_min);
     let (form_reschedule_notice_value, form_reschedule_notice_unit) =
         minutes_to_notice_form(reschedule_notice_min);
+    // Blank renders as "no limit"; 0 is a real value meaning "today only".
+    let form_booking_horizon_days = get_booking_horizon(&state.pool, &et_id)
+        .await
+        .map(|v| v.to_string())
+        .unwrap_or_default();
 
     let meeting_pattern_override: Option<String> = sqlx::query_scalar::<_, Option<String>>(
         "SELECT meeting_pattern_override FROM event_types WHERE id = ?",
@@ -9217,6 +9583,7 @@ async fn edit_group_event_type_form(
             original_slug => et_slug,
             resources_all => resources_all,
             can_manage_resources => auth_user.user.role == "admin",
+            can_enable_sms => can_enable_sms(&state.pool, &auth_user.user).await,
             selected_resource_ids => selected_resource_ids,
             resource_scheduling_mode => resource_scheduling_mode,
             form_title => et_title,
@@ -9250,6 +9617,7 @@ async fn edit_group_event_type_form(
             form_cancel_notice_unit => form_cancel_notice_unit,
             form_reschedule_notice_value => form_reschedule_notice_value,
             form_reschedule_notice_unit => form_reschedule_notice_unit,
+            form_booking_horizon_days => form_booking_horizon_days,
             tz_options => common_timezones_with(&form_timezone)
                 .iter()
                 .map(|(iana, label)| context! { value => iana, label => label })
@@ -9261,6 +9629,7 @@ async fn edit_group_event_type_form(
             selected_watcher_team_ids => selected_watcher_team_ids,
             error => "",
             sidebar => sidebar_context(&auth_user, "event-types"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
         })
@@ -9315,6 +9684,13 @@ async fn update_group_event_type(
 
     let new_slug = form.slug.trim().to_lowercase().replace(' ', "-");
     let requires_confirmation = form.requires_confirmation.as_deref() == Some("on");
+    let sms_phone_mode = resolve_phone_mode(
+        &state.pool,
+        user,
+        form.sms_phone_mode.as_deref(),
+        Some(&et_id),
+    )
+    .await;
     let visibility = form.visibility.as_deref().unwrap_or("public").to_string();
 
     // Check slug uniqueness within the team if changed
@@ -9331,7 +9707,11 @@ async fn update_group_event_type(
             return render_event_type_form_error(
                 &state,
                 &auth_user,
-                "An event type with this slug already exists in this team.",
+                &crate::i18n::translate(
+                    auth_user.lang,
+                    "form-error-event-type-slug-taken-team",
+                    None,
+                ),
                 &form,
                 true,
             )
@@ -9354,7 +9734,7 @@ async fn update_group_event_type(
         return render_event_type_form_error(
             &state,
             &auth_user,
-            "Location details are required (e.g. a video call link, phone number, or address).",
+            &crate::i18n::translate(auth_user.lang, "form-error-location-required", None),
             &form,
             true,
         )
@@ -9381,6 +9761,7 @@ async fn update_group_event_type(
         parse_notice_to_minutes(&form.cancel_notice_value, &form.cancel_notice_unit);
     let reschedule_notice_min =
         parse_notice_to_minutes(&form.reschedule_notice_value, &form.reschedule_notice_unit);
+    let booking_horizon_days = parse_optional_day_count(&form.booking_horizon_days);
 
     let meeting_pattern_override = form
         .meeting_pattern_override
@@ -9390,7 +9771,7 @@ async fn update_group_event_type(
         .map(str::to_string);
 
     let _ = sqlx::query(
-        "UPDATE event_types SET slug = ?, title = ?, description = ?, duration_min = ?, slot_interval_min = ?, buffer_before = ?, buffer_after = ?, min_notice_min = ?, requires_confirmation = ?, location_type = ?, location_value = ?, reminder_minutes = ?, visibility = ?, max_additional_guests = ?, scheduling_mode = ?, default_calendar_view = ?, first_slot_only = ?, timezone = ?, cancel_notice_min = ?, reschedule_notice_min = ?, meeting_pattern_override = ? WHERE id = ?",
+        "UPDATE event_types SET slug = ?, title = ?, description = ?, duration_min = ?, slot_interval_min = ?, buffer_before = ?, buffer_after = ?, min_notice_min = ?, requires_confirmation = ?, location_type = ?, location_value = ?, reminder_minutes = ?, visibility = ?, max_additional_guests = ?, scheduling_mode = ?, default_calendar_view = ?, first_slot_only = ?, timezone = ?, cancel_notice_min = ?, reschedule_notice_min = ?, meeting_pattern_override = ?, sms_phone_mode = ?, booking_horizon_days = ? WHERE id = ?",
     )
     .bind(&new_slug)
     .bind(form.title.trim())
@@ -9413,6 +9794,8 @@ async fn update_group_event_type(
     .bind(cancel_notice_min)
     .bind(reschedule_notice_min)
     .bind(&meeting_pattern_override)
+    .bind(&sms_phone_mode)
+    .bind(booking_horizon_days)
     .bind(&et_id)
     .execute(&state.pool)
     .await;
@@ -9673,8 +10056,10 @@ async fn redirect_g_to_team_slug_book(
 
 async fn redirect_team_link_to_team(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(token): Path<String>,
 ) -> impl IntoResponse {
+    let lang = crate::i18n::detect_from_headers(&headers);
     // Look up the team by invite_token (team links were migrated to teams)
     let team: Option<(Option<String>,)> =
         sqlx::query_as("SELECT slug FROM teams WHERE invite_token = ?")
@@ -9690,9 +10075,9 @@ async fn redirect_team_link_to_team(
         Some((None,)) => {
             // Team exists but has no slug — should not happen after migration fix,
             // but handle gracefully
-            Html("Team not found.".to_string()).into_response()
+            Html(crate::i18n::translate(lang, "error-team-not-found", None)).into_response()
         }
-        None => Html("Team not found.".to_string()).into_response(),
+        None => Html(crate::i18n::translate(lang, "error-team-not-found", None)).into_response(),
     }
 }
 
@@ -9721,7 +10106,13 @@ async fn team_profile_page(
         team_invite_token,
     ) = match team {
         Some(t) => t,
-        None => return Html("Team not found.".to_string()),
+        None => {
+            return Html(crate::i18n::translate(
+                optional_auth.lang,
+                "error-team-not-found",
+                None,
+            ))
+        }
     };
 
     // Logged-in team members (and global admins) bypass the private-team
@@ -9740,7 +10131,11 @@ async fn team_profile_page(
                 // valid — continue
             }
             _ => {
-                return Html("Team not found.".to_string());
+                return Html(crate::i18n::translate(
+                    optional_auth.lang,
+                    "error-team-not-found",
+                    None,
+                ));
             }
         }
     }
@@ -9924,6 +10319,7 @@ async fn team_profile_page(
             event_types => et_ctx,
             invite_token => invite_token_for_template,
             company_link => state.company_link.read().await.clone(),
+            lang => optional_auth.lang,
         })
         .unwrap_or_else(|e| internal_error_body("template render", &e)),
     )
@@ -9974,7 +10370,14 @@ async fn show_group_slots(
         default_calendar_view,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     // Resolve the team id once and reuse for membership checks and downstream
@@ -9989,7 +10392,14 @@ async fn show_group_slots(
     .unwrap_or(None)
     {
         Some(tid) => tid,
-        None => return Html("Event type not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     // Localize the team display name for the visitor (falls back to teams.name).
@@ -10053,14 +10463,14 @@ async fn show_group_slots(
     };
 
     if !can_view {
-        let msg = if visibility == "private" || visibility == "internal" {
-            "This event type requires an invite link."
+        let key = if visibility == "private" || visibility == "internal" {
+            "error-invite-required"
         } else {
             // Public event on private team without team invite — preserve legacy
             // "Event type not found" response so we don't leak existence.
-            "Event type not found."
+            "error-event-type-not-found"
         };
-        return Html(msg.to_string()).into_response();
+        return Html(crate::i18n::translate(lang, key, None)).into_response();
     }
 
     // can_book: only with a valid booking invite for private/internal events.
@@ -10072,6 +10482,7 @@ async fn show_group_slots(
 
     let guest_tz = parse_guest_tz(query.tz.as_deref());
     let host_tz = get_host_tz(&state.pool, &et_id).await;
+    let booking_horizon = get_booking_horizon(&state.pool, &et_id).await;
     let guest_tz_name = guest_tz.name().to_string();
 
     let (year, month) = parse_month_param(query.month.as_deref(), guest_tz);
@@ -10085,7 +10496,7 @@ async fn show_group_slots(
         days_in_month,
         today_date,
         month_year,
-    ) = build_month_params(year, month, host_tz, guest_tz, lang);
+    ) = build_month_params(year, month, host_tz, guest_tz, lang, booking_horizon);
 
     // Build team busy source: fetch busy times per member
     let now_host = Utc::now().with_timezone(&host_tz).naive_local();
@@ -10150,6 +10561,7 @@ async fn show_group_slots(
         min_notice,
         start_offset,
         days_ahead,
+        booking_horizon,
         host_tz,
         guest_tz,
         busy,
@@ -10273,11 +10685,11 @@ async fn show_group_book_form(
 ) -> Response {
     let embed = query.embed_params();
     let lang = crate::i18n::detect_from_headers(&headers);
-    let et: Option<(String, String, String, Option<String>, i32, String, Option<String>, String, String, i32, String, Option<String>, String)> = sqlx::query_as(
+    let et: Option<(String, String, String, Option<String>, i32, String, Option<String>, String, String, i32, String, Option<String>, String, String)> = sqlx::query_as(
         "SELECT et.id, et.slug,
                 COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = ?)), ''), et.title),
                 COALESCE(NULLIF(TRIM((SELECT etl.description FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = ?)), ''), et.description),
-                et.duration_min, et.location_type, et.location_value, t.name, et.visibility, et.max_additional_guests, t.visibility, t.invite_token, t.id
+                et.duration_min, et.location_type, et.location_value, t.name, et.visibility, et.max_additional_guests, t.visibility, t.invite_token, t.id, et.sms_phone_mode
          FROM event_types et
          JOIN teams t ON t.id = et.team_id
          WHERE t.slug = ? AND et.slug = ? AND et.enabled = 1",
@@ -10304,9 +10716,17 @@ async fn show_group_book_form(
         team_visibility,
         team_invite_token,
         team_id,
+        sms_phone_mode,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     // Localize the team display name for the visitor (falls back to teams.name).
@@ -10327,7 +10747,8 @@ async fn show_group_book_form(
         let token = match &query.invite {
             Some(t) => t,
             None => {
-                return Html("This event type requires an invite link.".to_string()).into_response()
+                return Html(crate::i18n::translate(lang, "error-invite-required", None))
+                    .into_response()
             }
         };
         let invite: Option<(String, String, Option<String>, i32, i32)> = sqlx::query_as(
@@ -10340,15 +10761,19 @@ async fn show_group_book_form(
         .unwrap_or(None);
 
         match invite {
-            None => return Html("Invalid invite link.".to_string()).into_response(),
+            None => {
+                return Html(crate::i18n::translate(lang, "error-invite-invalid", None))
+                    .into_response()
+            }
             Some((name, email, expires_at, max_uses, used_count)) => {
                 if let Some(exp) = &expires_at {
                     if exp < &chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string() {
-                        return Html("This invite link has expired.".to_string()).into_response();
+                        return Html(crate::i18n::translate(lang, "error-invite-expired", None))
+                            .into_response();
                     }
                 }
                 if used_count >= max_uses {
-                    return Html("This invite link has already been used.".to_string())
+                    return Html(crate::i18n::translate(lang, "error-invite-used", None))
                         .into_response();
                 }
                 invite_guest_name = Some(name);
@@ -10360,7 +10785,12 @@ async fn show_group_book_form(
         // unless the viewer is a logged-in team member or global admin.
         let valid = matches!((&team_invite_token, &query.invite), (Some(expected), Some(provided)) if !provided.is_empty() && provided == expected);
         if !valid {
-            return Html("Event type not found.".to_string()).into_response();
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+            .into_response();
         }
         invite_guest_name = None;
         invite_guest_email = None;
@@ -10371,14 +10801,28 @@ async fn show_group_book_form(
 
     let guest_tz = parse_guest_tz(query.tz.as_deref());
     let guest_tz_name = guest_tz.name().to_string();
-
+    let phone_default_country: String = crate::sms::default_country_code(&state.pool).await;
     let date = match NaiveDate::parse_from_str(&query.date, "%Y-%m-%d") {
         Ok(d) => d,
-        Err(_) => return Html("Invalid date format.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-invalid-date-format",
+                None,
+            ))
+            .into_response()
+        }
     };
     let time = match NaiveTime::parse_from_str(&query.time, "%H:%M") {
         Ok(t) => t,
-        Err(_) => return Html("Invalid time format.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-invalid-time-format",
+                None,
+            ))
+            .into_response()
+        }
     };
     let end_time = (date.and_time(time) + Duration::minutes(duration as i64))
         .time()
@@ -10417,6 +10861,9 @@ async fn show_group_book_form(
             form_email => invite_guest_email.as_deref().unwrap_or(""),
             form_notes => "",
             invite_token => query.invite.as_deref().unwrap_or(""),
+            sms_phone_mode => sms_phone_mode,
+            phone_default_country => phone_default_country,
+            form_phone => "",
             max_additional_guests => max_additional_guests,
             company_link => state.company_link.read().await.clone(),
             captcha_enabled => captcha.enabled,
@@ -10452,11 +10899,11 @@ async fn handle_group_booking(
         .is_err()
     {
         tracing::warn!("captcha failed on group booking");
-        return render_booking_action_error(
+        return render_booking_action_error_keys(
             &state,
             &headers,
-            "Captcha verification failed",
-            "Please go back and try again.",
+            "bae-title-captcha",
+            "bae-body-go-back",
         );
     }
     drop(captcha_cfg);
@@ -10464,12 +10911,16 @@ async fn handle_group_booking(
     let client_ip = client_ip_for_rate_limit(&headers);
     if state.booking_limiter.check_limited(&client_ip).await {
         tracing::warn!(ip = %client_ip, "rate limited");
-        return Html("Too many booking attempts. Please try again in a few minutes.".to_string())
-            .into_response();
+        return Html(crate::i18n::translate(
+            lang,
+            "error-too-many-bookings",
+            None,
+        ))
+        .into_response();
     }
 
     if let Err(e) = validate_booking_input(&form.name, &form.email, &form.notes) {
-        return render_booking_action_error(&state, &headers, "Invalid booking details", &e);
+        return render_booking_action_error_keys(&state, &headers, "bae-title-invalid-booking", e);
     }
 
     let et: Option<(String, String, String, i32, i32, i32, i32, i32, String, Option<String>, String, Option<i32>, String, i32, String, Option<String>)> = sqlx::query_as(
@@ -10506,9 +10957,23 @@ async fn handle_group_booking(
         team_invite_token,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
     let needs_approval = requires_confirmation != 0;
+    let sms_phone_mode: String =
+        sqlx::query_scalar("SELECT sms_phone_mode FROM event_types WHERE id = ?")
+            .bind(&et_id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None)
+            .unwrap_or_else(|| crate::sms::phone_mode::OFF.to_string());
     let scheduling_mode: String =
         sqlx::query_scalar("SELECT scheduling_mode FROM event_types WHERE id = ?")
             .bind(&et_id)
@@ -10523,9 +10988,17 @@ async fn handle_group_booking(
         &form.additional_guests,
         max_additional_guests,
         &form.email,
+        lang,
     ) {
         Ok(emails) => emails,
-        Err(e) => return Html(e).into_response(),
+        Err(e) => {
+            return render_booking_action_error(
+                &state,
+                &headers,
+                &crate::i18n::translate(lang, "bae-title-invalid-booking", None),
+                &e,
+            )
+        }
     };
 
     // Validate access
@@ -10533,7 +11006,8 @@ async fn handle_group_booking(
         let token = match &form.invite_token {
             Some(t) if !t.is_empty() => t,
             _ => {
-                return Html("This event type requires an invite link.".to_string()).into_response()
+                return Html(crate::i18n::translate(lang, "error-invite-required", None))
+                    .into_response()
             }
         };
         let invite: Option<(Option<String>, i32, i32)> = sqlx::query_as(
@@ -10546,15 +11020,19 @@ async fn handle_group_booking(
         .unwrap_or(None);
 
         match invite {
-            None => return Html("Invalid invite link.".to_string()).into_response(),
+            None => {
+                return Html(crate::i18n::translate(lang, "error-invite-invalid", None))
+                    .into_response()
+            }
             Some((expires_at, max_uses, used_count)) => {
                 if let Some(exp) = &expires_at {
                     if exp < &chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string() {
-                        return Html("This invite link has expired.".to_string()).into_response();
+                        return Html(crate::i18n::translate(lang, "error-invite-expired", None))
+                            .into_response();
                     }
                 }
                 if used_count >= max_uses {
-                    return Html("This invite link has already been used.".to_string())
+                    return Html(crate::i18n::translate(lang, "error-invite-used", None))
                         .into_response();
                 }
             }
@@ -10572,21 +11050,30 @@ async fn handle_group_booking(
         if !viewer_is_member_or_admin {
             let valid = matches!((&team_invite_token, &form.invite_token), (Some(expected), Some(provided)) if !provided.is_empty() && provided == expected);
             if !valid {
-                return Html("Event type not found.".to_string()).into_response();
+                return Html(crate::i18n::translate(
+                    lang,
+                    "error-event-type-not-found",
+                    None,
+                ))
+                .into_response();
             }
         }
     }
 
     let date = match NaiveDate::parse_from_str(&form.date, "%Y-%m-%d") {
         Ok(d) => d,
-        Err(_) => return Html("Invalid date.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(lang, "error-invalid-date", None)).into_response()
+        }
     };
     if let Err(e) = validate_date_not_too_far(date) {
-        return Html(e).into_response();
+        return render_booking_action_error_keys(&state, &headers, "bae-title-invalid-booking", e);
     }
     let start_time = match NaiveTime::parse_from_str(&form.time, "%H:%M") {
         Ok(t) => t,
-        Err(_) => return Html("Invalid time.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(lang, "error-invalid-time", None)).into_response()
+        }
     };
 
     let guest_tz = parse_guest_tz(form.tz.as_deref());
@@ -10602,7 +11089,22 @@ async fn handle_group_booking(
 
     let now = Local::now().naive_local();
     if slot_start < now + Duration::minutes(min_notice as i64) {
-        return Html("This slot is no longer available (too soon).".to_string()).into_response();
+        return Html(crate::i18n::translate(lang, "error-slot-too-soon", None)).into_response();
+    }
+
+    // Rolling booking horizon. The slot list already hides anything past it,
+    // but that is advisory: a crafted POST has to be rejected here too.
+    let horizon_end = horizon_last_date(
+        Utc::now().with_timezone(&host_tz).naive_local(),
+        get_booking_horizon(&state.pool, &et_id).await,
+    );
+    if horizon_end.is_some_and(|last| slot_start.date() > last) {
+        return Html(crate::i18n::translate(
+            lang,
+            "error-slot-beyond-horizon",
+            None,
+        ))
+        .into_response();
     }
 
     let id = uuid::Uuid::new_v4().to_string();
@@ -10655,8 +11157,12 @@ async fn handle_group_booking(
         .unwrap_or_default();
         if members.is_empty() {
             let _ = tx.rollback().await;
-            return Html("No team members are available for this slot.".to_string())
-                .into_response();
+            return Html(crate::i18n::translate(
+                lang,
+                "error-no-members-available",
+                None,
+            ))
+            .into_response();
         }
         // Submit-time re-check, mirroring pick_group_member: the slot grid
         // may be stale by the time the form is submitted.
@@ -10675,8 +11181,12 @@ async fn handle_group_booking(
             );
             if has_conflict(&busy, buf_start, buf_end) {
                 let _ = tx.rollback().await;
-                return Html("No team members are available for this slot.".to_string())
-                    .into_response();
+                return Html(crate::i18n::translate(
+                    lang,
+                    "error-no-members-available",
+                    None,
+                ))
+                .into_response();
             }
         }
         let joined = members
@@ -10702,8 +11212,12 @@ async fn handle_group_booking(
             Some((member_id, name, email)) => (Some(member_id), name, email, Vec::new()),
             None => {
                 let _ = tx.rollback().await;
-                return Html("No team members are available for this slot.".to_string())
-                    .into_response();
+                return Html(crate::i18n::translate(
+                    lang,
+                    "error-no-members-available",
+                    None,
+                ))
+                .into_response();
             }
         }
     };
@@ -10713,11 +11227,11 @@ async fn handle_group_booking(
         .await
     {
         let _ = tx.rollback().await;
-        return render_booking_action_error(
+        return render_booking_action_error_keys(
             &state,
             &headers,
-            "Not available right now",
-            "The host isn't accepting more bookings for this date. Please pick a different date, or check back later.",
+            "bae-title-unavailable",
+            "bae-body-unavailable",
         );
     }
 
@@ -10750,15 +11264,29 @@ async fn handle_group_booking(
     {
         crate::resources::ResourceCheck::Busy => {
             let _ = tx.rollback().await;
-            return Html("This slot is no longer available.".to_string()).into_response();
+            return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                .into_response();
         }
         crate::resources::ResourceCheck::Free { assigned } => assigned,
         crate::resources::ResourceCheck::NoResources => None,
     };
 
+    let sms_default_country: String = crate::sms::default_country_code(&state.pool).await;
+    let phone_to_store = match resolve_guest_phone(
+        &sms_phone_mode,
+        form.phone.as_deref(),
+        &sms_default_country,
+        lang,
+    ) {
+        Ok(value) => value,
+        Err((title, message)) => {
+            return render_booking_action_error(&state, &headers, &title, &message);
+        }
+    };
+
     let insert_result = sqlx::query(
-        "INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, notes, start_at, end_at, status, cancel_token, reschedule_token, assigned_user_id, confirm_token, language, assigned_resource_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, notes, start_at, end_at, status, cancel_token, reschedule_token, assigned_user_id, confirm_token, language, assigned_resource_id, guest_phone)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&et_id)
@@ -10776,6 +11304,7 @@ async fn handle_group_booking(
     .bind(&confirm_token)
     .bind(lang)
     .bind(&assigned_resource_id)
+    .bind(&phone_to_store)
     .execute(&mut *tx)
     .await;
 
@@ -10784,7 +11313,8 @@ async fn handle_group_booking(
         Err(e) => {
             let _ = tx.rollback().await;
             if e.to_string().contains("UNIQUE constraint failed") {
-                return Html("This slot is no longer available.".to_string()).into_response();
+                return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                    .into_response();
             }
             return internal_error_response("database query", &e);
         }
@@ -10804,7 +11334,8 @@ async fn handle_group_booking(
 
     if let Err(e) = tx.commit().await {
         if e.to_string().contains("UNIQUE constraint failed") {
-            return Html("This slot is no longer available.".to_string()).into_response();
+            return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                .into_response();
         }
         return internal_error_response("database query", &e);
     }
@@ -10963,6 +11494,21 @@ async fn handle_group_booking(
         }
     }
 
+    // Send booking SMS independently of the email/host notification path.
+    // Pending bookings are notified when they are approved.
+    notify_new_booking_sms(
+        &state,
+        crate::sms::collects_phone(&sms_phone_mode),
+        phone_to_store.as_deref(),
+        needs_approval,
+        &et_title,
+        &form.date,
+        &form.time,
+        &guest_timezone,
+        lang,
+    )
+    .await;
+
     let date_label = crate::i18n::format_long_date(date, lang);
 
     let tmpl = match state.templates.get_template("confirmed.html") {
@@ -10982,6 +11528,7 @@ async fn handle_group_booking(
             location_type => loc_type,
             location_value => location_display,
             additional_attendees => additional_attendees,
+            ics_url => format!("/booking/ics/{}", cancel_token),
             cancel_notice_min => cancel_notice_min,
             reschedule_notice_min => reschedule_notice_min,
             company_link => state.company_link.read().await.clone(),
@@ -11023,7 +11570,13 @@ async fn user_profile(
 
     let (user_id, user_name, user_title, user_bio, avatar_path, _language) = match user {
         Some(u) => u,
-        None => return Html("User not found.".to_string()),
+        None => {
+            return Html(crate::i18n::translate(
+                crate::i18n::detect_from_headers(&headers),
+                "error-user-not-found",
+                None,
+            ))
+        }
     };
     // Public pages follow the visitor's browser language (not the host's saved
     // UI preference) so title/description and chrome render in the guest's lang.
@@ -11106,13 +11659,27 @@ async fn show_dynamic_group_slots(
     query: &SlotsQuery,
 ) -> Html<String> {
     let lang = crate::i18n::detect_from_headers(headers);
-    let usernames = match parse_dynamic_group_usernames(combined_username) {
+    let usernames = match parse_dynamic_group_usernames(combined_username, lang) {
         Ok(u) => u,
-        Err(e) => return Html(e),
+        Err(e) => {
+            return render_booking_action_error_html(
+                state,
+                headers,
+                &crate::i18n::translate(lang, "bae-title-invalid-link", None),
+                &e,
+            )
+        }
     };
-    let dg_users = match validate_dynamic_group_users(&state.pool, &usernames).await {
+    let dg_users = match validate_dynamic_group_users(&state.pool, &usernames, lang).await {
         Ok(u) => u,
-        Err(e) => return Html(e),
+        Err(e) => {
+            return render_booking_action_error_html(
+                state,
+                headers,
+                &crate::i18n::translate(lang, "bae-title-invalid-link", None),
+                &e,
+            )
+        }
     };
 
     // Load event type from first user (owner)
@@ -11154,12 +11721,22 @@ async fn show_dynamic_group_slots(
         default_calendar_view,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+        }
     };
 
     // Dynamic group links only for public event types
     if visibility != "public" {
-        return Html("Dynamic group links are only available for public event types.".to_string());
+        return Html(crate::i18n::translate(
+            lang,
+            "error-dynamic-group-public-only",
+            None,
+        ));
     }
 
     // Build combined host display name
@@ -11171,6 +11748,7 @@ async fn show_dynamic_group_slots(
 
     let guest_tz = parse_guest_tz(query.tz.as_deref());
     let host_tz = get_host_tz(&state.pool, &et_id).await;
+    let booking_horizon = get_booking_horizon(&state.pool, &et_id).await;
     let guest_tz_name = guest_tz.name().to_string();
 
     let (year, month) = parse_month_param(query.month.as_deref(), guest_tz);
@@ -11184,7 +11762,7 @@ async fn show_dynamic_group_slots(
         days_in_month,
         today_date,
         month_year,
-    ) = build_month_params(year, month, host_tz, guest_tz, lang);
+    ) = build_month_params(year, month, host_tz, guest_tz, lang, booking_horizon);
 
     // Deferred loading: on initial page load (no &deferred=1), skip sync + computation
     // and render the page shell immediately. JS will fetch with &deferred=1 to get real data.
@@ -11241,6 +11819,7 @@ async fn show_dynamic_group_slots(
             min_notice,
             start_offset,
             days_ahead,
+            booking_horizon,
             host_tz,
             guest_tz,
             busy,
@@ -11334,21 +11913,35 @@ async fn show_dynamic_group_book_form(
     query: &BookQuery,
 ) -> Html<String> {
     let lang = crate::i18n::detect_from_headers(headers);
-    let usernames = match parse_dynamic_group_usernames(combined_username) {
+    let usernames = match parse_dynamic_group_usernames(combined_username, lang) {
         Ok(u) => u,
-        Err(e) => return Html(e),
+        Err(e) => {
+            return render_booking_action_error_html(
+                state,
+                headers,
+                &crate::i18n::translate(lang, "bae-title-invalid-link", None),
+                &e,
+            )
+        }
     };
-    let dg_users = match validate_dynamic_group_users(&state.pool, &usernames).await {
+    let dg_users = match validate_dynamic_group_users(&state.pool, &usernames, lang).await {
         Ok(u) => u,
-        Err(e) => return Html(e),
+        Err(e) => {
+            return render_booking_action_error_html(
+                state,
+                headers,
+                &crate::i18n::translate(lang, "bae-title-invalid-link", None),
+                &e,
+            )
+        }
     };
 
     let owner_username = &usernames[0];
-    let et: Option<(String, String, String, Option<String>, i32, String, Option<String>, String, i32)> = sqlx::query_as(
+    let et: Option<(String, String, String, Option<String>, i32, String, Option<String>, String, i32, String)> = sqlx::query_as(
         "SELECT et.id, et.slug,
                 COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = ?)), ''), et.title),
                 COALESCE(NULLIF(TRIM((SELECT etl.description FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = ?)), ''), et.description),
-                et.duration_min, et.location_type, et.location_value, et.visibility, et.max_additional_guests
+                et.duration_min, et.location_type, et.location_value, et.visibility, et.max_additional_guests, et.sms_phone_mode
          FROM event_types et
          JOIN accounts a ON a.id = et.account_id
          JOIN users u ON u.id = a.user_id
@@ -11372,13 +11965,24 @@ async fn show_dynamic_group_book_form(
         loc_value,
         visibility,
         max_additional_guests,
+        sms_phone_mode,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+        }
     };
 
     if visibility != "public" {
-        return Html("Dynamic group links are only available for public event types.".to_string());
+        return Html(crate::i18n::translate(
+            lang,
+            "error-dynamic-group-public-only",
+            None,
+        ));
     }
 
     let host_name = dg_users
@@ -11389,14 +11993,27 @@ async fn show_dynamic_group_book_form(
 
     let guest_tz = parse_guest_tz(query.tz.as_deref());
     let guest_tz_name = guest_tz.name().to_string();
+    let phone_default_country: String = crate::sms::default_country_code(&state.pool).await;
 
     let date = match NaiveDate::parse_from_str(&query.date, "%Y-%m-%d") {
         Ok(d) => d,
-        Err(_) => return Html("Invalid date format.".to_string()),
+        Err(_) => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-invalid-date-format",
+                None,
+            ))
+        }
     };
     let time = match NaiveTime::parse_from_str(&query.time, "%H:%M") {
         Ok(t) => t,
-        Err(_) => return Html("Invalid time format.".to_string()),
+        Err(_) => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-invalid-time-format",
+                None,
+            ))
+        }
     };
     let end_time = (date.and_time(time) + Duration::minutes(duration as i64))
         .time()
@@ -11425,6 +12042,9 @@ async fn show_dynamic_group_book_form(
             },
             host_name => host_name,
             username => combined_username,
+            sms_phone_mode => sms_phone_mode,
+            phone_default_country => phone_default_country,
+            form_phone => "",
             date => query.date,
             date_label => date_label,
             time_start => query.time,
@@ -11458,28 +12078,46 @@ async fn handle_dynamic_group_booking(
     let client_ip = client_ip_for_rate_limit(headers);
     if state.booking_limiter.check_limited(&client_ip).await {
         tracing::warn!(ip = %client_ip, "rate limited");
-        return Html("Too many booking attempts. Please try again in a few minutes.".to_string())
-            .into_response();
+        return Html(crate::i18n::translate(
+            lang,
+            "error-too-many-bookings",
+            None,
+        ))
+        .into_response();
     }
 
     if let Err(e) = validate_booking_input(&form.name, &form.email, &form.notes) {
-        return render_booking_action_error(state, headers, "Invalid booking details", &e);
+        return render_booking_action_error_keys(state, headers, "bae-title-invalid-booking", e);
     }
 
-    let usernames = match parse_dynamic_group_usernames(combined_username) {
+    let usernames = match parse_dynamic_group_usernames(combined_username, lang) {
         Ok(u) => u,
-        Err(e) => return Html(e).into_response(),
+        Err(e) => {
+            return render_booking_action_error(
+                state,
+                headers,
+                &crate::i18n::translate(lang, "bae-title-invalid-link", None),
+                &e,
+            )
+        }
     };
-    let dg_users = match validate_dynamic_group_users(&state.pool, &usernames).await {
+    let dg_users = match validate_dynamic_group_users(&state.pool, &usernames, lang).await {
         Ok(u) => u,
-        Err(e) => return Html(e).into_response(),
+        Err(e) => {
+            return render_booking_action_error(
+                state,
+                headers,
+                &crate::i18n::translate(lang, "bae-title-invalid-link", None),
+                &e,
+            )
+        }
     };
 
     let owner_username = &usernames[0];
-    let et: Option<(String, String, String, i32, i32, i32, i32, i32, String, Option<String>, String, Option<i32>, String, i32)> = sqlx::query_as(
+    let et: Option<(String, String, String, i32, i32, i32, i32, i32, String, Option<String>, String, Option<i32>, String, i32, String)> = sqlx::query_as(
         "SELECT et.id, et.slug,
                 COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = ?)), ''), et.title),
-                et.duration_min, et.buffer_before, et.buffer_after, et.min_notice_min, et.requires_confirmation, et.location_type, et.location_value, u.id, et.reminder_minutes, et.visibility, et.max_additional_guests
+                et.duration_min, et.buffer_before, et.buffer_after, et.min_notice_min, et.requires_confirmation, et.location_type, et.location_value, u.id, et.reminder_minutes, et.visibility, et.max_additional_guests, et.sms_phone_mode
          FROM event_types et
          JOIN accounts a ON a.id = et.account_id
          JOIN users u ON u.id = a.user_id
@@ -11507,14 +12145,26 @@ async fn handle_dynamic_group_booking(
         reminder_min,
         visibility,
         max_additional_guests,
+        sms_phone_mode,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     if visibility != "public" {
-        return Html("Dynamic group links are only available for public event types.".to_string())
-            .into_response();
+        return Html(crate::i18n::translate(
+            lang,
+            "error-dynamic-group-public-only",
+            None,
+        ))
+        .into_response();
     }
 
     let needs_approval = requires_confirmation != 0;
@@ -11524,21 +12174,33 @@ async fn handle_dynamic_group_booking(
         &form.additional_guests,
         max_additional_guests,
         &form.email,
+        lang,
     ) {
         Ok(emails) => emails,
-        Err(e) => return Html(e).into_response(),
+        Err(e) => {
+            return render_booking_action_error(
+                state,
+                headers,
+                &crate::i18n::translate(lang, "bae-title-invalid-booking", None),
+                &e,
+            )
+        }
     };
 
     let date = match NaiveDate::parse_from_str(&form.date, "%Y-%m-%d") {
         Ok(d) => d,
-        Err(_) => return Html("Invalid date.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(lang, "error-invalid-date", None)).into_response()
+        }
     };
     if let Err(e) = validate_date_not_too_far(date) {
-        return Html(e).into_response();
+        return render_booking_action_error_keys(state, headers, "bae-title-invalid-booking", e);
     }
     let start_time = match NaiveTime::parse_from_str(&form.time, "%H:%M") {
         Ok(t) => t,
-        Err(_) => return Html("Invalid time.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(lang, "error-invalid-time", None)).into_response()
+        }
     };
 
     let guest_tz = parse_guest_tz(form.tz.as_deref());
@@ -11555,7 +12217,22 @@ async fn handle_dynamic_group_booking(
 
     let now = Local::now().naive_local();
     if slot_start < now + Duration::minutes(min_notice as i64) {
-        return Html("This slot is no longer available (too soon).".to_string()).into_response();
+        return Html(crate::i18n::translate(lang, "error-slot-too-soon", None)).into_response();
+    }
+
+    // Rolling booking horizon. The slot list already hides anything past it,
+    // but that is advisory: a crafted POST has to be rejected here too.
+    let horizon_end = horizon_last_date(
+        Utc::now().with_timezone(&host_tz).naive_local(),
+        get_booking_horizon(&state.pool, &et_id).await,
+    );
+    if horizon_end.is_some_and(|last| slot_start.date() > last) {
+        return Html(crate::i18n::translate(
+            lang,
+            "error-slot-beyond-horizon",
+            None,
+        ))
+        .into_response();
     }
 
     let buf_start = slot_start - Duration::minutes(buffer_before as i64);
@@ -11572,9 +12249,11 @@ async fn handle_dynamic_group_booking(
             busy.extend(user_avail_as_busy(&state.pool, uid, buf_start, buf_end, host_tz).await);
         }
         if has_conflict(&busy, buf_start, buf_end) {
-            return Html(format!(
-                "This slot is no longer available ({} has a conflict).",
-                uname
+            return Html(tr1(
+                lang,
+                "error-slot-unavailable-member",
+                "username",
+                uname,
             ))
             .into_response();
         }
@@ -11584,11 +12263,11 @@ async fn handle_dynamic_group_booking(
     // single assignee on the booking, so per-member caps fall back to
     // event-type-wide here.
     if would_exceed_frequency_limit(&state.pool, &et_id, slot_start, None).await {
-        return render_booking_action_error(
+        return render_booking_action_error_keys(
             state,
             headers,
-            "Not available right now",
-            "The host isn't accepting more bookings for this date. Please pick a different date, or check back later.",
+            "bae-title-unavailable",
+            "bae-body-unavailable",
         );
     }
 
@@ -11644,15 +12323,29 @@ async fn handle_dynamic_group_booking(
     {
         crate::resources::ResourceCheck::Busy => {
             let _ = tx.rollback().await;
-            return Html("This slot is no longer available.".to_string()).into_response();
+            return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                .into_response();
         }
         crate::resources::ResourceCheck::Free { assigned } => assigned,
         crate::resources::ResourceCheck::NoResources => None,
     };
 
+    let sms_default_country_dg: String = crate::sms::default_country_code(&state.pool).await;
+    let phone_to_store = match resolve_guest_phone(
+        &sms_phone_mode,
+        form.phone.as_deref(),
+        &sms_default_country_dg,
+        lang,
+    ) {
+        Ok(value) => value,
+        Err((title, message)) => {
+            return render_booking_action_error(state, headers, &title, &message);
+        }
+    };
+
     let insert_result = sqlx::query(
-        "INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, notes, start_at, end_at, status, cancel_token, reschedule_token, confirm_token, language, assigned_resource_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, notes, start_at, end_at, status, cancel_token, reschedule_token, confirm_token, language, assigned_resource_id, guest_phone)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&et_id)
@@ -11669,6 +12362,7 @@ async fn handle_dynamic_group_booking(
     .bind(&confirm_token)
     .bind(lang)
     .bind(&assigned_resource_id)
+    .bind(&phone_to_store)
     .execute(&mut *tx)
     .await;
 
@@ -11677,7 +12371,8 @@ async fn handle_dynamic_group_booking(
         Err(e) => {
             let _ = tx.rollback().await;
             if e.to_string().contains("UNIQUE constraint failed") {
-                return Html("This slot is no longer available.".to_string()).into_response();
+                return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                    .into_response();
             }
             return internal_error_response("database query", &e);
         }
@@ -11709,7 +12404,8 @@ async fn handle_dynamic_group_booking(
 
     if let Err(e) = tx.commit().await {
         if e.to_string().contains("UNIQUE constraint failed") {
-            return Html("This slot is no longer available.".to_string()).into_response();
+            return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                .into_response();
         }
         return internal_error_response("database query", &e);
     }
@@ -11849,6 +12545,7 @@ async fn handle_dynamic_group_booking(
             location_type => loc_type,
             location_value => location_display,
             additional_attendees => all_additional,
+            ics_url => format!("/booking/ics/{}", cancel_token),
             cancel_notice_min => cancel_notice_min,
             reschedule_notice_min => reschedule_notice_min,
             company_link => state.company_link.read().await.clone(),
@@ -11894,7 +12591,14 @@ async fn show_slots_for_user(
 
     let (host_user_id, host_name, host_title, host_avatar_path, _user_lang) = match user {
         Some(user) => user,
-        None => return Html("User not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                crate::i18n::detect_from_headers(&headers),
+                "error-user-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     // Public booking pages follow the visitor's browser language.
@@ -11932,7 +12636,14 @@ async fn show_slots_for_user(
         default_calendar_view,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     // Validate invite token for private event types
@@ -11942,7 +12653,8 @@ async fn show_slots_for_user(
         let token = match &query.invite {
             Some(t) => t,
             None => {
-                return Html("This event type requires an invite link.".to_string()).into_response()
+                return Html(crate::i18n::translate(lang, "error-invite-required", None))
+                    .into_response()
             }
         };
         let invite: Option<(String, String, Option<String>, i32, i32)> = sqlx::query_as(
@@ -11955,15 +12667,19 @@ async fn show_slots_for_user(
         .unwrap_or(None);
 
         match invite {
-            None => return Html("Invalid invite link.".to_string()).into_response(),
+            None => {
+                return Html(crate::i18n::translate(lang, "error-invite-invalid", None))
+                    .into_response()
+            }
             Some((name, email, expires_at, max_uses, used_count)) => {
                 if let Some(exp) = &expires_at {
                     if exp < &chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string() {
-                        return Html("This invite link has expired.".to_string()).into_response();
+                        return Html(crate::i18n::translate(lang, "error-invite-expired", None))
+                            .into_response();
                     }
                 }
                 if used_count >= max_uses {
-                    return Html("This invite link has already been used.".to_string())
+                    return Html(crate::i18n::translate(lang, "error-invite-used", None))
                         .into_response();
                 }
                 invite_guest_name = Some(name);
@@ -11980,6 +12696,7 @@ async fn show_slots_for_user(
 
     let guest_tz = parse_guest_tz(query.tz.as_deref());
     let host_tz = get_host_tz(&state.pool, &et_id).await;
+    let booking_horizon = get_booking_horizon(&state.pool, &et_id).await;
     let guest_tz_name = guest_tz.name().to_string();
 
     let (year, month) = parse_month_param(query.month.as_deref(), guest_tz);
@@ -11993,7 +12710,7 @@ async fn show_slots_for_user(
         days_in_month,
         today_date,
         month_year,
-    ) = build_month_params(year, month, host_tz, guest_tz, lang);
+    ) = build_month_params(year, month, host_tz, guest_tz, lang, booking_horizon);
 
     let now_host = Utc::now().with_timezone(&host_tz).naive_local();
     let end_date = now_host.date() + Duration::days((start_offset + days_ahead) as i64);
@@ -12018,6 +12735,7 @@ async fn show_slots_for_user(
         min_notice,
         start_offset,
         days_ahead,
+        booking_horizon,
         host_tz,
         guest_tz,
         busy,
@@ -12110,11 +12828,11 @@ async fn show_book_form_for_user(
     }
 
     let content_lang = crate::i18n::detect_from_headers(&headers);
-    let et: Option<(String, String, String, Option<String>, i32, String, Option<String>, String, i32, Option<String>)> = sqlx::query_as(
+    let et: Option<(String, String, String, Option<String>, i32, String, Option<String>, String, i32, Option<String>, String)> = sqlx::query_as(
         "SELECT et.id, et.slug,
                 COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = ?)), ''), et.title),
                 COALESCE(NULLIF(TRIM((SELECT etl.description FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = ?)), ''), et.description),
-                et.duration_min, et.location_type, et.location_value, et.visibility, et.max_additional_guests, u.language
+                et.duration_min, et.location_type, et.location_value, et.visibility, et.max_additional_guests, u.language, et.sms_phone_mode
          FROM event_types et
          JOIN accounts a ON a.id = et.account_id
          JOIN users u ON u.id = a.user_id
@@ -12139,9 +12857,17 @@ async fn show_book_form_for_user(
         visibility,
         max_additional_guests,
         _user_lang,
+        sms_phone_mode,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                crate::i18n::detect_from_headers(&headers),
+                "error-event-type-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     // Public booking pages follow the visitor's browser language.
@@ -12154,7 +12880,8 @@ async fn show_book_form_for_user(
         let token = match &query.invite {
             Some(t) => t,
             None => {
-                return Html("This event type requires an invite link.".to_string()).into_response()
+                return Html(crate::i18n::translate(lang, "error-invite-required", None))
+                    .into_response()
             }
         };
         let invite: Option<(String, String, Option<String>, i32, i32)> = sqlx::query_as(
@@ -12167,15 +12894,19 @@ async fn show_book_form_for_user(
         .unwrap_or(None);
 
         match invite {
-            None => return Html("Invalid invite link.".to_string()).into_response(),
+            None => {
+                return Html(crate::i18n::translate(lang, "error-invite-invalid", None))
+                    .into_response()
+            }
             Some((name, email, expires_at, max_uses, used_count)) => {
                 if let Some(exp) = &expires_at {
                     if exp < &chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string() {
-                        return Html("This invite link has expired.".to_string()).into_response();
+                        return Html(crate::i18n::translate(lang, "error-invite-expired", None))
+                            .into_response();
                     }
                 }
                 if used_count >= max_uses {
-                    return Html("This invite link has already been used.".to_string())
+                    return Html(crate::i18n::translate(lang, "error-invite-used", None))
                         .into_response();
                 }
                 invite_guest_name = Some(name);
@@ -12196,14 +12927,29 @@ async fn show_book_form_for_user(
 
     let guest_tz = parse_guest_tz(query.tz.as_deref());
     let guest_tz_name = guest_tz.name().to_string();
+    let phone_default_country: String = crate::sms::default_country_code(&state.pool).await;
 
     let date = match NaiveDate::parse_from_str(&query.date, "%Y-%m-%d") {
         Ok(d) => d,
-        Err(_) => return Html("Invalid date format.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-invalid-date-format",
+                None,
+            ))
+            .into_response()
+        }
     };
     let time = match NaiveTime::parse_from_str(&query.time, "%H:%M") {
         Ok(t) => t,
-        Err(_) => return Html("Invalid time format.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-invalid-time-format",
+                None,
+            ))
+            .into_response()
+        }
     };
     let end_time = (date.and_time(time) + Duration::minutes(duration as i64))
         .time()
@@ -12232,6 +12978,9 @@ async fn show_book_form_for_user(
             },
             host_name => host_name,
             username => username,
+            sms_phone_mode => sms_phone_mode,
+            phone_default_country => phone_default_country,
+            form_phone => "",
             date => query.date,
             date_label => date_label,
             time_start => query.time,
@@ -12275,11 +13024,11 @@ async fn handle_booking_for_user(
         .is_err()
     {
         tracing::warn!("captcha failed on user booking");
-        return render_booking_action_error(
+        return render_booking_action_error_keys(
             &state,
             &headers,
-            "Captcha verification failed",
-            "Please go back and try again.",
+            "bae-title-captcha",
+            "bae-body-go-back",
         );
     }
     drop(captcha_cfg);
@@ -12292,20 +13041,24 @@ async fn handle_booking_for_user(
     let client_ip = client_ip_for_rate_limit(&headers);
     if state.booking_limiter.check_limited(&client_ip).await {
         tracing::warn!(ip = %client_ip, "rate limited");
-        return Html("Too many booking attempts. Please try again in a few minutes.".to_string())
-            .into_response();
+        return Html(crate::i18n::translate(
+            crate::i18n::detect_from_headers(&headers),
+            "error-too-many-bookings",
+            None,
+        ))
+        .into_response();
     }
 
     if let Err(e) = validate_booking_input(&form.name, &form.email, &form.notes) {
-        return render_booking_action_error(&state, &headers, "Invalid booking details", &e);
+        return render_booking_action_error_keys(&state, &headers, "bae-title-invalid-booking", e);
     }
 
     // Confirmation page + guest emails follow the booker's browser language.
     let lang = crate::i18n::detect_from_headers(&headers);
-    let et: Option<(String, String, String, i32, i32, i32, i32, i32, String, Option<String>, String, Option<i32>, String, i32, Option<String>)> = sqlx::query_as(
+    let et: Option<(String, String, String, i32, i32, i32, i32, i32, String, Option<String>, String, Option<i32>, String, i32, Option<String>, String)> = sqlx::query_as(
         "SELECT et.id, et.slug,
                 COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = ?)), ''), et.title),
-                et.duration_min, et.buffer_before, et.buffer_after, et.min_notice_min, et.requires_confirmation, et.location_type, et.location_value, u.id, et.reminder_minutes, et.visibility, et.max_additional_guests, u.language
+                et.duration_min, et.buffer_before, et.buffer_after, et.min_notice_min, et.requires_confirmation, et.location_type, et.location_value, u.id, et.reminder_minutes, et.visibility, et.max_additional_guests, u.language, et.sms_phone_mode
          FROM event_types et
          JOIN accounts a ON a.id = et.account_id
          JOIN users u ON u.id = a.user_id
@@ -12334,21 +13087,49 @@ async fn handle_booking_for_user(
         visibility,
         max_additional_guests,
         _user_lang,
+        sms_phone_mode,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                crate::i18n::detect_from_headers(&headers),
+                "error-event-type-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     let needs_approval = requires_confirmation != 0;
+    let sms_default_country: String = crate::sms::default_country_code(&state.pool).await;
+    let phone_to_store = match resolve_guest_phone(
+        &sms_phone_mode,
+        form.phone.as_deref(),
+        &sms_default_country,
+        lang,
+    ) {
+        Ok(value) => value,
+        Err((title, message)) => {
+            return render_booking_action_error(&state, &headers, &title, &message);
+        }
+    };
 
     // Parse additional guests
     let additional_attendees = match parse_additional_guests(
         &form.additional_guests,
         max_additional_guests,
         &form.email,
+        lang,
     ) {
         Ok(emails) => emails,
-        Err(e) => return Html(e).into_response(),
+        Err(e) => {
+            return render_booking_action_error(
+                &state,
+                &headers,
+                &crate::i18n::translate(lang, "bae-title-invalid-booking", None),
+                &e,
+            )
+        }
     };
 
     // Validate invite token for private event types
@@ -12356,7 +13137,8 @@ async fn handle_booking_for_user(
         let token = match &form.invite_token {
             Some(t) if !t.is_empty() => t,
             _ => {
-                return Html("This event type requires an invite link.".to_string()).into_response()
+                return Html(crate::i18n::translate(lang, "error-invite-required", None))
+                    .into_response()
             }
         };
         let invite: Option<(Option<String>, i32, i32)> = sqlx::query_as(
@@ -12369,15 +13151,19 @@ async fn handle_booking_for_user(
         .unwrap_or(None);
 
         match invite {
-            None => return Html("Invalid invite link.".to_string()).into_response(),
+            None => {
+                return Html(crate::i18n::translate(lang, "error-invite-invalid", None))
+                    .into_response()
+            }
             Some((expires_at, max_uses, used_count)) => {
                 if let Some(exp) = &expires_at {
                     if exp < &chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string() {
-                        return Html("This invite link has expired.".to_string()).into_response();
+                        return Html(crate::i18n::translate(lang, "error-invite-expired", None))
+                            .into_response();
                     }
                 }
                 if used_count >= max_uses {
-                    return Html("This invite link has already been used.".to_string())
+                    return Html(crate::i18n::translate(lang, "error-invite-used", None))
                         .into_response();
                 }
             }
@@ -12386,14 +13172,18 @@ async fn handle_booking_for_user(
 
     let date = match NaiveDate::parse_from_str(&form.date, "%Y-%m-%d") {
         Ok(d) => d,
-        Err(_) => return Html("Invalid date.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(lang, "error-invalid-date", None)).into_response()
+        }
     };
     if let Err(e) = validate_date_not_too_far(date) {
-        return Html(e).into_response();
+        return render_booking_action_error_keys(&state, &headers, "bae-title-invalid-booking", e);
     }
     let start_time = match NaiveTime::parse_from_str(&form.time, "%H:%M") {
         Ok(t) => t,
-        Err(_) => return Html("Invalid time.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(lang, "error-invalid-time", None)).into_response()
+        }
     };
 
     let guest_tz = parse_guest_tz(form.tz.as_deref());
@@ -12410,7 +13200,22 @@ async fn handle_booking_for_user(
 
     let now = Local::now().naive_local();
     if slot_start < now + Duration::minutes(min_notice as i64) {
-        return Html("This slot is no longer available (too soon).".to_string()).into_response();
+        return Html(crate::i18n::translate(lang, "error-slot-too-soon", None)).into_response();
+    }
+
+    // Rolling booking horizon. The slot list already hides anything past it,
+    // but that is advisory: a crafted POST has to be rejected here too.
+    let horizon_end = horizon_last_date(
+        Utc::now().with_timezone(&host_tz).naive_local(),
+        get_booking_horizon(&state.pool, &et_id).await,
+    );
+    if horizon_end.is_some_and(|last| slot_start.date() > last) {
+        return Html(crate::i18n::translate(
+            lang,
+            "error-slot-beyond-horizon",
+            None,
+        ))
+        .into_response();
     }
 
     let buf_start = slot_start - Duration::minutes(buffer_before as i64);
@@ -12453,18 +13258,18 @@ async fn handle_booking_for_user(
     .await;
     if has_conflict(&busy, buf_start, buf_end) {
         let _ = tx.rollback().await;
-        return Html("This slot is no longer available.".to_string()).into_response();
+        return Html(crate::i18n::translate(lang, "error-slot-unavailable", None)).into_response();
     }
 
     // Check booking frequency limits. Personal event-type flows don't have a
     // team assignee, so per-member caps degrade to event-type-wide here.
     if would_exceed_frequency_limit(&state.pool, &et_id, slot_start, None).await {
         let _ = tx.rollback().await;
-        return render_booking_action_error(
+        return render_booking_action_error_keys(
             &state,
             &headers,
-            "Not available right now",
-            "The host isn't accepting more bookings for this date. Please pick a different date, or check back later.",
+            "bae-title-unavailable",
+            "bae-body-unavailable",
         );
     }
 
@@ -12497,15 +13302,16 @@ async fn handle_booking_for_user(
     {
         crate::resources::ResourceCheck::Busy => {
             let _ = tx.rollback().await;
-            return Html("This slot is no longer available.".to_string()).into_response();
+            return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                .into_response();
         }
         crate::resources::ResourceCheck::Free { assigned } => assigned,
         crate::resources::ResourceCheck::NoResources => None,
     };
 
     let insert_result = sqlx::query(
-        "INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, notes, start_at, end_at, status, cancel_token, reschedule_token, confirm_token, language, assigned_resource_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, notes, start_at, end_at, status, cancel_token, reschedule_token, confirm_token, language, assigned_resource_id, guest_phone)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&et_id)
@@ -12522,6 +13328,7 @@ async fn handle_booking_for_user(
     .bind(&confirm_token)
     .bind(lang)
     .bind(&assigned_resource_id)
+    .bind(&phone_to_store)
     .execute(&mut *tx)
     .await;
 
@@ -12530,7 +13337,8 @@ async fn handle_booking_for_user(
         Err(e) => {
             let _ = tx.rollback().await;
             if e.to_string().contains("UNIQUE constraint failed") {
-                return Html("This slot is no longer available.".to_string()).into_response();
+                return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                    .into_response();
             }
             return internal_error_response("database query", &e);
         }
@@ -12550,7 +13358,8 @@ async fn handle_booking_for_user(
 
     if let Err(e) = tx.commit().await {
         if e.to_string().contains("UNIQUE constraint failed") {
-            return Html("This slot is no longer available.".to_string()).into_response();
+            return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                .into_response();
         }
         return internal_error_response("database query", &e);
     }
@@ -12681,6 +13490,21 @@ async fn handle_booking_for_user(
         }
     }
 
+    // Send booking SMS independently of the email/host notification path.
+    // Pending bookings are notified when they are approved.
+    notify_new_booking_sms(
+        &state,
+        crate::sms::collects_phone(&sms_phone_mode),
+        phone_to_store.as_deref(),
+        needs_approval,
+        &et_title,
+        &form.date,
+        &form.time,
+        &guest_timezone,
+        lang,
+    )
+    .await;
+
     let host_name: String = sqlx::query_scalar("SELECT name FROM users WHERE username = ?")
         .bind(&username)
         .fetch_optional(&state.pool)
@@ -12709,6 +13533,7 @@ async fn handle_booking_for_user(
             location_type => loc_type,
             location_value => location_display,
             additional_attendees => additional_attendees,
+            ics_url => format!("/booking/ics/{}", cancel_token),
             cancel_notice_min => cancel_notice_min,
             reschedule_notice_min => reschedule_notice_min,
             company_link => state.company_link.read().await.clone(),
@@ -12943,6 +13768,7 @@ async fn fetch_busy_times_for_user(
         host_tz,
         event_type_id,
         None,
+        None,
     )
     .await
 }
@@ -12955,6 +13781,7 @@ async fn fetch_busy_times_for_user_ex(
     host_tz: Tz,
     event_type_id: Option<&str>,
     exclude_booking_id: Option<&str>,
+    exclude_booking_uid: Option<&str>,
 ) -> Vec<(NaiveDateTime, NaiveDateTime)> {
     // Events are stored in compact iCal form ("YYYYMMDDTHHMMSS" for timed,
     // "YYYYMMDD" for all-day), so both overlap bounds must also be compact
@@ -12971,6 +13798,10 @@ async fn fetch_busy_times_for_user_ex(
 
     // Empty string means NOT EXISTS is always true (no rows match), so all calendars pass
     let et_id_for_filter = event_type_id.unwrap_or("");
+    // A booking pushed to CalDAV comes back through sync as an `events` row
+    // with the same UID. Excluding only its `bookings` row would therefore
+    // still make the booking conflict with its own calendar copy.
+    let exclude_uid = exclude_booking_uid.unwrap_or("");
 
     let events: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT e.start_at, e.end_at, e.timezone FROM events e
@@ -12983,11 +13814,14 @@ async fn fetch_busy_times_for_user_ex(
            AND (e.rrule IS NULL OR e.rrule = '')
            AND (e.status IS NULL OR e.status != 'CANCELLED')
            AND (e.transp IS NULL OR e.transp != 'TRANSPARENT')
+           AND (? = '' OR e.uid != ?)
            AND e.start_at <= ? AND e.end_at >= ?",
     )
     .bind(user_id)
     .bind(et_id_for_filter)
     .bind(et_id_for_filter)
+    .bind(exclude_uid)
+    .bind(exclude_uid)
     .bind(&end_compact)
     .bind(&start_compact)
     .fetch_all(pool)
@@ -13014,11 +13848,14 @@ async fn fetch_busy_times_for_user_ex(
                 OR c.id IN (SELECT calendar_id FROM event_type_calendars WHERE event_type_id = ?))
            AND (e.status IS NULL OR e.status != 'CANCELLED')
            AND (e.transp IS NULL OR e.transp != 'TRANSPARENT')
+           AND (? = '' OR e.uid != ?)
            AND e.rrule IS NOT NULL AND e.rrule != '' AND (e.start_at <= ? OR e.start_at <= ?)",
     )
     .bind(user_id)
     .bind(et_id_for_filter)
     .bind(et_id_for_filter)
+    .bind(exclude_uid)
+    .bind(exclude_uid)
     .bind(&end_iso)
     .bind(&end_compact_rrule)
     .fetch_all(pool)
@@ -13092,6 +13929,28 @@ enum BusySource {
     Team(HashMap<String, Vec<(NaiveDateTime, NaiveDateTime)>>),
 }
 
+/// Whether one slot (buffers already applied) is free under a [`BusySource`].
+/// Shared by the slot grid and the submit-time re-checks so the two can never
+/// disagree about what a busy source means.
+fn busy_source_is_free(
+    busy: &BusySource,
+    buf_start: NaiveDateTime,
+    buf_end: NaiveDateTime,
+) -> bool {
+    match busy {
+        BusySource::Individual(times) => !has_conflict(times, buf_start, buf_end),
+        BusySource::Group(member_busy) => member_busy
+            .values()
+            .any(|times| !has_conflict(times, buf_start, buf_end)),
+        BusySource::Team(member_busy) => {
+            !member_busy.is_empty()
+                && member_busy
+                    .values()
+                    .all(|times| !has_conflict(times, buf_start, buf_end))
+        }
+    }
+}
+
 /// Compute available slots for an event type.
 /// Caller provides pre-fetched busy times via BusySource.
 /// Effective weekly availability rules for an event type: the owner's live
@@ -13141,6 +14000,7 @@ async fn compute_slots(
     min_notice: i32,
     start_offset: i32,
     days_ahead: i32,
+    booking_horizon_days: Option<i32>,
     host_tz: Tz,
     guest_tz: Tz,
     busy: BusySource,
@@ -13214,6 +14074,7 @@ async fn compute_slots(
         min_notice,
         start_offset,
         days_ahead,
+        booking_horizon_days,
         host_tz,
         guest_tz,
         busy,
@@ -13534,6 +14395,7 @@ fn compute_slots_from_rules(
     min_notice: i32,
     start_offset: i32,
     days_ahead: i32,
+    booking_horizon_days: Option<i32>,
     host_tz: Tz,
     guest_tz: Tz,
     busy: BusySource,
@@ -13547,6 +14409,13 @@ fn compute_slots_from_rules(
     let mut result = Vec::new();
 
     for day_offset in start_offset..(start_offset + days_ahead) {
+        // Rolling booking horizon. `day_offset` counts days from today in the
+        // host timezone, which is exactly what the horizon bounds, so it can
+        // be compared directly. Offsets only increase, so stop rather than skip.
+        if booking_horizon_days.is_some_and(|days| day_offset > days) {
+            break;
+        }
+
         let date = now_host.date() + Duration::days(day_offset as i64);
         let date_str = date.format("%Y-%m-%d").to_string();
 
@@ -13615,20 +14484,7 @@ fn compute_slots_from_rules(
                 let buf_start = slot_start - Duration::minutes(buffer_before as i64);
                 let buf_end = slot_end + Duration::minutes(buffer_after as i64);
 
-                let is_free = match &busy {
-                    BusySource::Individual(times) => !has_conflict(times, buf_start, buf_end),
-                    BusySource::Group(member_busy) => member_busy
-                        .values()
-                        .any(|times| !has_conflict(times, buf_start, buf_end)),
-                    BusySource::Team(member_busy) => {
-                        !member_busy.is_empty()
-                            && member_busy
-                                .values()
-                                .all(|times| !has_conflict(times, buf_start, buf_end))
-                    }
-                };
-
-                if is_free {
+                if busy_source_is_free(&busy, buf_start, buf_end) {
                     let slot_start_utc = host_tz
                         .from_local_datetime(&slot_start)
                         .earliest()
@@ -13747,12 +14603,13 @@ fn build_month_params(
     host_tz: Tz,
     guest_tz: Tz,
     lang: &str,
+    booking_horizon_days: Option<i32>,
 ) -> (
     i32,
     i32,
     String,
     Option<String>,
-    String,
+    Option<String>,
     u32,
     u32,
     String,
@@ -13794,12 +14651,19 @@ fn build_month_params(
         None
     };
 
+    // next_month: None once the following month starts past the booking
+    // horizon, so the forward arrow disappears instead of leading to a month
+    // with nothing bookable in it.
     let (ny, nm) = if month == 12 {
         (year + 1, 1)
     } else {
         (year, month + 1)
     };
-    let next_month = format!("{}-{:02}", ny, nm);
+    let next_month_start = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap();
+    let next_month = match horizon_last_date(now_host, booking_horizon_days) {
+        Some(last) if next_month_start > last => None,
+        _ => Some(format!("{}-{:02}", ny, nm)),
+    };
 
     // Monday = 0 for the grid
     let first_weekday = month_start.weekday().num_days_from_monday();
@@ -13855,6 +14719,42 @@ fn guest_to_host_local(guest_local: NaiveDateTime, guest_tz: Tz, host_tz: Tz) ->
         .unwrap_or_else(|| guest_tz.from_utc_datetime(&guest_local))
         .with_timezone(&Utc);
     utc.with_timezone(&host_tz).naive_local()
+}
+
+/// Get the rolling booking horizon for an event type, in days.
+/// `None` (the stored NULL) means a guest may book arbitrarily far ahead.
+async fn get_booking_horizon(pool: &SqlitePool, et_id: &str) -> Option<i32> {
+    sqlx::query_scalar::<_, Option<i32>>(
+        "SELECT booking_horizon_days FROM event_types WHERE id = ?",
+    )
+    .bind(et_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten()
+}
+
+/// The last host-local date a guest may book, for a given horizon.
+/// `None` horizon means unlimited, so no date is ever past it. A horizon that
+/// runs off the end of the representable calendar is unlimited for the same
+/// reason, so `checked_add_signed` degrades to `None` rather than panicking
+/// (`NaiveDate + TimeDelta` panics on overflow). The day loop in
+/// `compute_slots_from_rules` treats such a horizon as unreachable too.
+///
+/// A negative horizon is only reachable by writing the column directly, since
+/// `parse_optional_day_count` rejects one. It has to mean "nothing bookable",
+/// so it is clamped to yesterday. Left to the arithmetic, a large negative
+/// overflows to `None` and reads as unlimited, which is the wrong direction
+/// to fail in.
+fn horizon_last_date(now_host: NaiveDateTime, horizon: Option<i32>) -> Option<NaiveDate> {
+    horizon.and_then(|days| {
+        let date = now_host.date();
+        if days < 0 {
+            return date.pred_opt();
+        }
+        date.checked_add_signed(Duration::days(days as i64))
+    })
 }
 
 async fn get_host_tz(pool: &SqlitePool, et_id: &str) -> Tz {
@@ -14058,7 +14958,77 @@ fn preset_accent(theme: &str) -> &'static str {
     }
 }
 
+/// Convert a `#rrggbb` color to HSL: hue in degrees [0,360), saturation and
+/// lightness in [0,1]. Returns None for anything `hex_to_rgb` rejects.
+fn hex_to_hsl(hex: &str) -> Option<(f32, f32, f32)> {
+    let (r, g, b) = hex_to_rgb(hex.trim().trim_start_matches('#'))?;
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d <= f32::EPSILON {
+        return Some((0.0, 0.0, l));
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let h = if max == r {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    Some((h.rem_euclid(360.0), s, l))
+}
+
+/// Convert HSL back to a `#rrggbb` string. Saturation and lightness are clamped
+/// to [0,1], so callers can offset a lightness past the ends of the scale.
+fn hsl_to_hex(h: f32, s: f32, l: f32) -> String {
+    let (s, l) = (s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
+    let h = h.rem_euclid(360.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let byte = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
+}
+
+/// Lightness targets for a derived dark palette, matching the scale the
+/// built-in dark theme uses in `base.html` (bg #09090b, surface #18181b,
+/// border #27272a, border-hover #52525b, text #fafafa, muted #a1a1aa).
+const DARK_BG_L: f32 = 0.04;
+const DARK_SURFACE_L: f32 = 0.095;
+const DARK_TEXT_L: f32 = 0.97;
+/// Offsets applied to the resolved dark surface/text to get the supporting
+/// neutrals, so they stay in the same color family as the rest of the palette.
+const DARK_BORDER_STEP: f32 = 0.055;
+const DARK_BORDER_HOVER_STEP: f32 = 0.23;
+const DARK_TEXT_SECONDARY_STEP: f32 = 0.32;
+const DARK_TEXT_MUTED_STEP: f32 = 0.34;
+/// A tinted near-black reads as brand-colored; a fully saturated one reads as
+/// broken. Text carries even less tint so it stays comfortable to read.
+const DARK_NEUTRAL_MAX_SAT: f32 = 0.40;
+const DARK_TEXT_MAX_SAT: f32 = 0.15;
+/// Floor for secondary/muted text, so they never sink into the background when
+/// the configured palette is unusual.
+const DARK_TEXT_MIN_L: f32 = 0.40;
+
 /// Build custom theme CSS from user-provided hex colors.
+///
+/// The admin panel only collects one set of colors, which are taken to be the
+/// light palette. A dark counterpart is derived from them: hue and (clamped)
+/// saturation are kept so the brand tint survives, while lightness is re-mapped
+/// onto the built-in dark scale. Emitting the configured colors unchanged under
+/// `html.dark` used to leave dark mode fully light (issue #177). A palette that
+/// is already dark is passed through as configured.
 fn custom_theme_css(
     accent: &str,
     accent_hover: &str,
@@ -14077,15 +15047,59 @@ fn custom_theme_css(
     {
         return String::new();
     }
+    // validate_hex trims before measuring, and the admin form stores whatever
+    // was pasted, so trim here too: byte-slicing an untrimmed accent below
+    // would read the wrong nibbles and silently emit rgba(0,0,0,..).
+    let (accent, accent_hover) = (accent.trim(), accent_hover.trim());
+    let (bg, surface, text) = (bg.trim(), surface.trim(), text.trim());
+
     // Parse accent for subtle/border/muted derivations
     let r = u8::from_str_radix(&accent[1..3], 16).unwrap_or(0);
     let g = u8::from_str_radix(&accent[3..5], 16).unwrap_or(0);
     let b = u8::from_str_radix(&accent[5..7], 16).unwrap_or(0);
 
+    // Anchor the dark neutrals on the background hue: a surface of #fff carries
+    // no hue of its own, so deriving it from the surface would drop the tint.
+    let (bg_h, bg_s, bg_l) = hex_to_hsl(bg).unwrap_or((0.0, 0.0, 1.0));
+    let (text_h, text_s, text_l) = hex_to_hsl(text).unwrap_or((0.0, 0.0, 0.0));
+    let neutral_s = bg_s.min(DARK_NEUTRAL_MAX_SAT);
+    // Text darker than its background means the palette was designed for light
+    // mode, whatever its absolute lightness. Testing the pair rather than the
+    // background alone also covers mid-tone backgrounds, which an absolute
+    // threshold would leave with dark mode still looking like light mode.
+    let (dark_bg, dark_surface, dark_text) = if text_l < bg_l {
+        (
+            hsl_to_hex(bg_h, neutral_s, DARK_BG_L),
+            hsl_to_hex(bg_h, neutral_s, DARK_SURFACE_L),
+            hsl_to_hex(text_h, text_s.min(DARK_TEXT_MAX_SAT), DARK_TEXT_L),
+        )
+    } else {
+        (bg.to_string(), surface.to_string(), text.to_string())
+    };
+
+    // Supporting neutrals track the resolved surface and text, whether those
+    // were derived above or configured as a dark palette to begin with.
+    let (surf_h, surf_s, surf_l) = hex_to_hsl(&dark_surface).unwrap_or((0.0, 0.0, DARK_SURFACE_L));
+    let (txt_h, txt_s, txt_l) = hex_to_hsl(&dark_text).unwrap_or((0.0, 0.0, DARK_TEXT_L));
+    let dark_border = hsl_to_hex(surf_h, surf_s, surf_l + DARK_BORDER_STEP);
+    let dark_border_hover = hsl_to_hex(surf_h, surf_s, surf_l + DARK_BORDER_HOVER_STEP);
+    let dark_text_secondary = hsl_to_hex(
+        txt_h,
+        txt_s,
+        (txt_l - DARK_TEXT_SECONDARY_STEP).max(DARK_TEXT_MIN_L),
+    );
+    let dark_text_muted = hsl_to_hex(
+        txt_h,
+        txt_s,
+        (txt_l - DARK_TEXT_MUTED_STEP).max(DARK_TEXT_MIN_L),
+    );
+
     format!(
         ":root{{--bg:{bg};--surface:{surface};--text:{text};--accent:{accent};--accent-hover:{accent_hover};\
          --accent-subtle:rgba({r},{g},{b},0.08);--accent-border:rgba({r},{g},{b},0.25);--accent-muted:rgba({r},{g},{b},0.5)}}\
-         html.dark{{--bg:{bg};--surface:{surface};--text:{text};--accent:{accent};--accent-hover:{accent_hover};\
+         html.dark{{--bg:{dark_bg};--surface:{dark_surface};--surface-hover:{dark_border};--text:{dark_text};\
+         --text-secondary:{dark_text_secondary};--text-muted:{dark_text_muted};--border:{dark_border};--border-hover:{dark_border_hover};\
+         --accent:{accent};--accent-hover:{accent_hover};\
          --accent-subtle:rgba({r},{g},{b},0.12);--accent-border:rgba({r},{g},{b},0.3);--accent-muted:rgba({r},{g},{b},0.5)}}",
     )
 }
@@ -14176,12 +15190,18 @@ async fn show_slots(
         default_calendar_view,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+        }
     };
 
     // Block private event types on legacy route (use / or /team/ routes with invite token instead)
     if visibility == "private" || visibility == "internal" {
-        return Html("This event type requires an invite link.".to_string());
+        return Html(crate::i18n::translate(lang, "error-invite-required", None));
     }
 
     let host_info: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
@@ -14200,6 +15220,7 @@ async fn show_slots(
 
     let guest_tz = parse_guest_tz(query.tz.as_deref());
     let host_tz = get_host_tz(&state.pool, &et_id).await;
+    let booking_horizon = get_booking_horizon(&state.pool, &et_id).await;
     let guest_tz_name = guest_tz.name().to_string();
 
     let (year, mo) = parse_month_param(query.month.as_deref(), guest_tz);
@@ -14213,7 +15234,7 @@ async fn show_slots(
         days_in_month,
         today_date,
         month_year,
-    ) = build_month_params(year, mo, host_tz, guest_tz, lang);
+    ) = build_month_params(year, mo, host_tz, guest_tz, lang, booking_horizon);
 
     let now_host = Utc::now().with_timezone(&host_tz).naive_local();
     let end_date = now_host.date() + Duration::days((start_offset + days_ahead) as i64);
@@ -14238,6 +15259,7 @@ async fn show_slots(
         min_notice,
         start_offset,
         days_ahead,
+        booking_horizon,
         host_tz,
         guest_tz,
         busy,
@@ -14342,8 +15364,8 @@ async fn show_book_form(
     Query(query): Query<BookQuery>,
 ) -> impl IntoResponse {
     let lang = crate::i18n::detect_from_headers(&headers);
-    let et: Option<(String, String, String, Option<String>, i32, i32, String)> = sqlx::query_as(
-        "SELECT id, slug, title, description, duration_min, max_additional_guests, visibility
+    let et: Option<(String, String, String, Option<String>, i32, i32, String, bool)> = sqlx::query_as(
+        "SELECT id, slug, title, description, duration_min, max_additional_guests, visibility, sms_phone_mode
          FROM event_types WHERE slug = ? AND enabled = 1",
     )
     .bind(&slug)
@@ -14351,15 +15373,29 @@ async fn show_book_form(
     .await
     .unwrap_or(None);
 
-    let (et_id, et_slug, et_title, et_desc, duration, max_additional_guests, visibility) = match et
-    {
+    let (
+        et_id,
+        et_slug,
+        et_title,
+        et_desc,
+        duration,
+        max_additional_guests,
+        visibility,
+        sms_phone_mode,
+    ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+        }
     };
 
     // Block non-public event types on legacy route
     if visibility == "private" || visibility == "internal" {
-        return Html("This event type requires an invite link.".to_string());
+        return Html(crate::i18n::translate(lang, "error-invite-required", None));
     }
 
     let host_name: String = sqlx::query_scalar(
@@ -14373,14 +15409,27 @@ async fn show_book_form(
 
     let guest_tz = parse_guest_tz(query.tz.as_deref());
     let guest_tz_name = guest_tz.name().to_string();
+    let phone_default_country: String = crate::sms::default_country_code(&state.pool).await;
 
     let date = match NaiveDate::parse_from_str(&query.date, "%Y-%m-%d") {
         Ok(d) => d,
-        Err(_) => return Html("Invalid date format.".to_string()),
+        Err(_) => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-invalid-date-format",
+                None,
+            ))
+        }
     };
     let time = match NaiveTime::parse_from_str(&query.time, "%H:%M") {
         Ok(t) => t,
-        Err(_) => return Html("Invalid time format.".to_string()),
+        Err(_) => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-invalid-time-format",
+                None,
+            ))
+        }
     };
     let end_time = (date.and_time(time) + Duration::minutes(duration as i64))
         .time()
@@ -14415,6 +15464,9 @@ async fn show_book_form(
             form_name => "",
             form_email => "",
             form_notes => "",
+            form_phone => "",
+            sms_phone_mode => sms_phone_mode,
+            phone_default_country => phone_default_country,
             max_additional_guests => max_additional_guests,
             company_link => state.company_link.read().await.clone(),
             captcha_enabled => captcha.enabled,
@@ -14427,14 +15479,18 @@ async fn show_book_form(
     Html(rendered)
 }
 
-fn validate_booking_input(name: &str, email: &str, notes: &Option<String>) -> Result<(), String> {
+fn validate_booking_input(
+    name: &str,
+    email: &str,
+    notes: &Option<String>,
+) -> Result<(), &'static str> {
     let name = name.trim();
     if name.is_empty() || name.len() > 255 {
-        return Err("Name must be between 1 and 255 characters.".to_string());
+        return Err("validate-name-length");
     }
     let email = email.trim();
     if email.is_empty() || email.len() > 255 {
-        return Err("Email must be between 1 and 255 characters.".to_string());
+        return Err("validate-email-length");
     }
     if !email.contains('@')
         || email
@@ -14442,20 +15498,20 @@ fn validate_booking_input(name: &str, email: &str, notes: &Option<String>) -> Re
             .next()
             .is_none_or(|domain| !domain.contains('.'))
     {
-        return Err("Please enter a valid email address.".to_string());
+        return Err("validate-email-invalid");
     }
     if let Some(notes) = notes {
         if notes.len() > 5000 {
-            return Err("Notes must be 5000 characters or less.".to_string());
+            return Err("validate-notes-length");
         }
     }
     Ok(())
 }
 
-fn validate_date_not_too_far(date: NaiveDate) -> Result<(), String> {
+fn validate_date_not_too_far(date: NaiveDate) -> Result<(), &'static str> {
     let max_date = Utc::now().naive_utc().date() + Duration::days(366);
     if date > max_date {
-        return Err("Cannot book more than one year in advance.".to_string());
+        return Err("validate-date-too-far");
     }
     Ok(())
 }
@@ -14466,13 +15522,14 @@ fn parse_additional_guests(
     raw: &Option<String>,
     max: i32,
     primary_email: &str,
+    lang: &str,
 ) -> Result<Vec<String>, String> {
     let raw = match raw {
         Some(s) if !s.trim().is_empty() => s,
         _ => return Ok(vec![]),
     };
     if max <= 0 {
-        return Err("Additional guests are not allowed for this event type.".to_string());
+        return Err(crate::i18n::translate(lang, "guests-not-allowed", None));
     }
     let emails: Vec<String> = raw
         .split(',')
@@ -14480,7 +15537,9 @@ fn parse_additional_guests(
         .filter(|s| !s.is_empty())
         .collect();
     if emails.len() > max as usize {
-        return Err(format!("You can add at most {} additional guest(s).", max));
+        let mut args = fluent_bundle::FluentArgs::new();
+        args.set("max", crate::i18n::number(max as f64));
+        return Err(crate::i18n::translate(lang, "guests-too-many", Some(&args)));
     }
     let primary = primary_email.trim().to_lowercase();
     let mut seen = std::collections::HashSet::new();
@@ -14495,7 +15554,7 @@ fn parse_additional_guests(
                 .next()
                 .is_none_or(|domain| !domain.contains('.'))
         {
-            return Err(format!("Invalid additional guest email: {}", email));
+            return Err(tr1(lang, "guests-invalid-email", "email", email));
         }
         if seen.insert(email.clone()) {
             result.push(email.clone());
@@ -14520,6 +15579,131 @@ struct BookForm {
     additional_guests: Option<String>,
     #[serde(rename = "cap-token", default)]
     captcha_token: Option<String>,
+    /// Optional guest phone number (E.164, e.g. `+15551234567`). Only shown
+    /// on the booking page / used for SMS when the event type has
+    /// `sms_phone_mode` set; ignored otherwise even if posted.
+    #[serde(default)]
+    phone: Option<String>,
+}
+
+/// Whether `user` may put an event type into an SMS-sending mode.
+///
+/// SMS spends instance-wide credit an admin paid for and the recipient is
+/// guest-controlled, so the default matches shared resources: admins only,
+/// with an explicit opt-out for instances where everyone is trusted.
+async fn can_enable_sms(pool: &SqlitePool, user: &crate::models::User) -> bool {
+    if user.role == "admin" {
+        return true;
+    }
+    sqlx::query_scalar::<_, bool>(
+        "SELECT sms_allow_all_users FROM auth_config WHERE id = 'singleton'",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None)
+    .unwrap_or(false)
+}
+
+/// The phone mode to store for an event type, given what the form posted.
+///
+/// A user who may not enable SMS never has their post honoured: on create the
+/// event type stays `off`, and on edit the stored value is carried forward, so
+/// a member editing an admin's event type cannot silently turn SMS off either.
+async fn resolve_phone_mode(
+    pool: &SqlitePool,
+    user: &crate::models::User,
+    posted: Option<&str>,
+    event_type_id: Option<&str>,
+) -> String {
+    if can_enable_sms(pool, user).await {
+        return crate::sms::phone_mode::parse(posted.unwrap_or("")).to_string();
+    }
+
+    match event_type_id {
+        Some(id) => {
+            sqlx::query_scalar::<_, String>("SELECT sms_phone_mode FROM event_types WHERE id = ?")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .unwrap_or(None)
+                .unwrap_or_else(|| crate::sms::phone_mode::OFF.to_string())
+        }
+        None => crate::sms::phone_mode::OFF.to_string(),
+    }
+}
+
+/// Resolve the guest's phone number for storage, honouring the event type's
+/// phone mode. `Err` carries the localised (title, message) pair to render.
+///
+/// The booking form validates the same rules client-side with
+/// `setCustomValidity`, so a guest with JavaScript on gets an inline field
+/// error instead of ever reaching this. This is the backstop.
+fn resolve_guest_phone(
+    mode: &str,
+    raw: Option<&str>,
+    default_country: &str,
+    lang: &str,
+) -> Result<Option<String>, (String, String)> {
+    if !crate::sms::collects_phone(mode) {
+        return Ok(None);
+    }
+
+    let invalid = |key: &str| {
+        (
+            crate::i18n::translate(lang, "book-phone-invalid-title", None),
+            crate::i18n::translate(lang, key, None),
+        )
+    };
+
+    match raw.map(str::trim).filter(|p| !p.is_empty()) {
+        None if crate::sms::requires_phone(mode) => Err(invalid("book-phone-required")),
+        None => Ok(None),
+        Some(value) => match crate::sms::phone::normalize(value, default_country) {
+            Some(e164) => Ok(Some(e164)),
+            None => Err(invalid("book-phone-invalid")),
+        },
+    }
+}
+
+/// Confirmation SMS for a freshly submitted booking.
+///
+/// Bookings that need approval stay silent here: the guest hears from us when
+/// the host approves, matching the email flow. `date` and `start_time` are the
+/// guest's own submitted values, so the SMS shows the time the guest picked in
+/// the timezone they picked it in.
+#[allow(clippy::too_many_arguments)]
+async fn notify_new_booking_sms(
+    state: &AppState,
+    sms_enabled: bool,
+    phone: Option<&str>,
+    needs_approval: bool,
+    event_title: &str,
+    date: &str,
+    start_time: &str,
+    timezone: &str,
+    lang: &str,
+) {
+    if needs_approval || !sms_enabled {
+        return;
+    }
+    let Some(phone) = phone.map(str::trim).filter(|p| !p.is_empty()) else {
+        return;
+    };
+
+    crate::sms::notify_guest(
+        &state.pool,
+        &state.secret_key,
+        crate::sms::SmsEvent::Confirmed,
+        crate::sms::SmsContext {
+            phone,
+            event_title,
+            date,
+            start_time,
+            timezone,
+            lang: Some(lang),
+        },
+    )
+    .await;
 }
 
 #[allow(dead_code)]
@@ -14539,11 +15723,11 @@ async fn handle_booking(
         .is_err()
     {
         tracing::warn!("captcha failed on booking");
-        return render_booking_action_error(
+        return render_booking_action_error_keys(
             &state,
             &headers,
-            "Captcha verification failed",
-            "Please go back and try again.",
+            "bae-title-captcha",
+            "bae-body-go-back",
         );
     }
     drop(captcha_cfg);
@@ -14551,16 +15735,34 @@ async fn handle_booking(
     let client_ip = client_ip_for_rate_limit(&headers);
     if state.booking_limiter.check_limited(&client_ip).await {
         tracing::warn!(ip = %client_ip, "rate limited");
-        return Html("Too many booking attempts. Please try again in a few minutes.".to_string())
-            .into_response();
+        return Html(crate::i18n::translate(
+            lang,
+            "error-too-many-bookings",
+            None,
+        ))
+        .into_response();
     }
 
     if let Err(e) = validate_booking_input(&form.name, &form.email, &form.notes) {
-        return render_booking_action_error(&state, &headers, "Invalid booking details", &e);
+        return render_booking_action_error_keys(&state, &headers, "bae-title-invalid-booking", e);
     }
 
-    let et: Option<(String, String, String, i32, i32, i32, i32, i32, Option<i32>, i32, String)> = sqlx::query_as(
-        "SELECT id, slug, title, duration_min, buffer_before, buffer_after, min_notice_min, requires_confirmation, reminder_minutes, max_additional_guests, visibility
+    #[allow(clippy::type_complexity)]
+    let et: Option<(
+        String,
+        String,
+        String,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        Option<i32>,
+        i32,
+        String,
+        String,
+    )> = sqlx::query_as(
+        "SELECT id, slug, title, duration_min, buffer_before, buffer_after, min_notice_min, requires_confirmation, reminder_minutes, max_additional_guests, visibility, sms_phone_mode
          FROM event_types WHERE slug = ? AND enabled = 1",
     )
     .bind(&slug)
@@ -14580,15 +15782,41 @@ async fn handle_booking(
         reminder_min,
         max_additional_guests,
         visibility,
+        sms_phone_mode,
     ) = match et {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
     let needs_approval = requires_confirmation != 0;
 
+    // Optional phone number, only meaningful (and only stored) when this
+    // event type opted into SMS notifications. A guest-posted phone value
+    // is silently dropped otherwise, so enabling/disabling SMS per event
+    // type can never leak a phone number nobody asked to collect.
+    let sms_default_country: String = crate::sms::default_country_code(&state.pool).await;
+
+    let phone_to_store = match resolve_guest_phone(
+        &sms_phone_mode,
+        form.phone.as_deref(),
+        &sms_default_country,
+        lang,
+    ) {
+        Ok(value) => value,
+        Err((title, message)) => {
+            return render_booking_action_error(&state, &headers, &title, &message);
+        }
+    };
+
     // Block non-public event types on legacy route
     if visibility == "private" || visibility == "internal" {
-        return Html("This event type requires an invite link.".to_string()).into_response();
+        return Html(crate::i18n::translate(lang, "error-invite-required", None)).into_response();
     }
 
     // Parse additional guests
@@ -14596,9 +15824,17 @@ async fn handle_booking(
         &form.additional_guests,
         max_additional_guests,
         &form.email,
+        lang,
     ) {
         Ok(emails) => emails,
-        Err(e) => return Html(e).into_response(),
+        Err(e) => {
+            return render_booking_action_error(
+                &state,
+                &headers,
+                &crate::i18n::translate(lang, "bae-title-invalid-booking", None),
+                &e,
+            )
+        }
     };
 
     // Get the host user_id for user-scoped busy time check
@@ -14613,14 +15849,18 @@ async fn handle_booking(
 
     let date = match NaiveDate::parse_from_str(&form.date, "%Y-%m-%d") {
         Ok(d) => d,
-        Err(_) => return Html("Invalid date.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(lang, "error-invalid-date", None)).into_response()
+        }
     };
     if let Err(e) = validate_date_not_too_far(date) {
-        return Html(e).into_response();
+        return render_booking_action_error_keys(&state, &headers, "bae-title-invalid-booking", e);
     }
     let start_time = match NaiveTime::parse_from_str(&form.time, "%H:%M") {
         Ok(t) => t,
-        Err(_) => return Html("Invalid time.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(lang, "error-invalid-time", None)).into_response()
+        }
     };
 
     let guest_tz = parse_guest_tz(form.tz.as_deref());
@@ -14638,7 +15878,22 @@ async fn handle_booking(
     // Validate minimum notice
     let now = Local::now().naive_local();
     if slot_start < now + Duration::minutes(min_notice as i64) {
-        return Html("This slot is no longer available (too soon).".to_string()).into_response();
+        return Html(crate::i18n::translate(lang, "error-slot-too-soon", None)).into_response();
+    }
+
+    // Rolling booking horizon. The slot list already hides anything past it,
+    // but that is advisory: a crafted POST has to be rejected here too.
+    let horizon_end = horizon_last_date(
+        Utc::now().with_timezone(&host_tz).naive_local(),
+        get_booking_horizon(&state.pool, &et_id).await,
+    );
+    if horizon_end.is_some_and(|last| slot_start.date() > last) {
+        return Html(crate::i18n::translate(
+            lang,
+            "error-slot-beyond-horizon",
+            None,
+        ))
+        .into_response();
     }
 
     // Validate conflicts
@@ -14684,18 +15939,18 @@ async fn handle_booking(
     .await;
     if has_conflict(&busy, buf_start, buf_end) {
         let _ = tx.rollback().await;
-        return Html("This slot is no longer available.".to_string()).into_response();
+        return Html(crate::i18n::translate(lang, "error-slot-unavailable", None)).into_response();
     }
 
     // Check booking frequency limits. Personal event-type flows don't have a
     // team assignee, so per-member caps degrade to event-type-wide here.
     if would_exceed_frequency_limit(&state.pool, &et_id, slot_start, None).await {
         let _ = tx.rollback().await;
-        return render_booking_action_error(
+        return render_booking_action_error_keys(
             &state,
             &headers,
-            "Not available right now",
-            "The host isn't accepting more bookings for this date. Please pick a different date, or check back later.",
+            "bae-title-unavailable",
+            "bae-body-unavailable",
         );
     }
 
@@ -14728,15 +15983,16 @@ async fn handle_booking(
     {
         crate::resources::ResourceCheck::Busy => {
             let _ = tx.rollback().await;
-            return Html("This slot is no longer available.".to_string()).into_response();
+            return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                .into_response();
         }
         crate::resources::ResourceCheck::Free { assigned } => assigned,
         crate::resources::ResourceCheck::NoResources => None,
     };
 
     let insert_result = sqlx::query(
-        "INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, notes, start_at, end_at, status, cancel_token, reschedule_token, confirm_token, language, assigned_resource_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, notes, start_at, end_at, status, cancel_token, reschedule_token, confirm_token, language, assigned_resource_id, guest_phone)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&et_id)
@@ -14753,6 +16009,7 @@ async fn handle_booking(
     .bind(&confirm_token)
     .bind(lang)
     .bind(&assigned_resource_id)
+    .bind(&phone_to_store)
     .execute(&mut *tx)
     .await;
 
@@ -14761,7 +16018,8 @@ async fn handle_booking(
         Err(e) => {
             let _ = tx.rollback().await;
             if e.to_string().contains("UNIQUE constraint failed") {
-                return Html("This slot is no longer available.".to_string()).into_response();
+                return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                    .into_response();
             }
             return internal_error_response("database query", &e);
         }
@@ -14781,7 +16039,8 @@ async fn handle_booking(
 
     if let Err(e) = tx.commit().await {
         if e.to_string().contains("UNIQUE constraint failed") {
-            return Html("This slot is no longer available.".to_string()).into_response();
+            return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                .into_response();
         }
         return internal_error_response("database query", &e);
     }
@@ -14901,6 +16160,21 @@ async fn handle_booking(
         }
     }
 
+    // Send booking SMS independently of the email/host notification path.
+    // Pending bookings are notified when they are approved.
+    notify_new_booking_sms(
+        &state,
+        crate::sms::collects_phone(&sms_phone_mode),
+        phone_to_store.as_deref(),
+        needs_approval,
+        &et_title,
+        &form.date,
+        &form.time,
+        &guest_timezone,
+        lang,
+    )
+    .await;
+
     // Render confirmation
     let host_name: String = sqlx::query_scalar(
         "SELECT a.name FROM accounts a JOIN event_types et ON et.account_id = a.id WHERE et.id = ?",
@@ -14930,6 +16204,7 @@ async fn handle_booking(
             notes => form.notes,
             pending => needs_approval,
             additional_attendees => additional_attendees,
+            ics_url => format!("/booking/ics/{}", cancel_token),
             cancel_notice_min => cancel_notice_min,
             reschedule_notice_min => reschedule_notice_min,
             company_link => state.company_link.read().await.clone(),
@@ -14946,6 +16221,16 @@ async fn handle_booking(
 struct TroubleshootQuery {
     date: Option<String>,
     event_type: Option<String>,
+}
+
+/// Translate a message that takes exactly one string argument.
+///
+/// Server-rendered labels (the troubleshoot timeline, mostly) are built one at
+/// a time and would otherwise each need four lines of FluentArgs plumbing.
+fn tr1(lang: &str, key: &str, arg: &str, value: &str) -> String {
+    let mut args = fluent_bundle::FluentArgs::new();
+    args.set(arg, fluent_bundle::FluentValue::from(value));
+    crate::i18n::translate(lang, key, Some(&args))
 }
 
 async fn troubleshoot(
@@ -14991,6 +16276,7 @@ async fn troubleshoot(
                 user_name => &user.name,
                 no_event_types => true,
                 sidebar => sidebar_context(&auth_user, "troubleshoot"),
+                lang => auth_user.lang,
                 impersonating => impersonating,
                 impersonating_name => impersonating_name,
             })
@@ -15017,8 +16303,16 @@ async fn troubleshoot(
 
     let et_id = match et_id {
         Some((id,)) => id,
-        None => return Html("Event type not found".to_string()),
+        None => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "error-event-type-not-found",
+                None,
+            ))
+        }
     };
+
+    let booking_horizon = get_booking_horizon(&state.pool, &et_id).await;
 
     // Check availability overrides for this date
     let target_date_str = target_date.format("%Y-%m-%d").to_string();
@@ -15223,6 +16517,12 @@ async fn troubleshoot(
 
     let min_start = now_host + Duration::minutes(min_notice as i64);
 
+    // This view reimplements availability for a single date and shares no code
+    // with compute_slots, so the rolling booking horizon is checked separately.
+    // The whole target date is either inside the window or outside it.
+    let beyond_horizon =
+        horizon_last_date(now_host, booking_horizon).is_some_and(|last| target_date > last);
+
     // Parse availability windows
     let avail_windows: Vec<(NaiveTime, NaiveTime)> = rules
         .iter()
@@ -15273,12 +16573,18 @@ async fn troubleshoot(
             None,
         )
         .await;
-    let resource_label = format!("Resource busy: {}", resource_names.join(", "));
+    let lang = auth_user.lang;
+    let resource_label = tr1(
+        lang,
+        "troubleshoot-label-resource-busy",
+        "names",
+        &resource_names.join(", "),
+    );
 
     // Scan in 15-min increments and classify each tick
     struct Tick {
         time: NaiveTime,
-        status: String, // "available", "outside", "busy_event", "booking", "buffer", "min_notice"
+        status: String, // "available", "outside", "busy_event", "booking", "buffer", "min_notice", "beyond_horizon"
         label: String,
         detail: String,
     }
@@ -15300,7 +16606,7 @@ async fn troubleshoot(
             ticks.push(Tick {
                 time: cursor,
                 status: "outside".to_string(),
-                label: "Outside availability".to_string(),
+                label: crate::i18n::translate(lang, "troubleshoot-label-outside", None),
                 detail: String::new(),
             });
             cursor = (tick_dt + tick_size).time();
@@ -15312,7 +16618,29 @@ async fn troubleshoot(
             ticks.push(Tick {
                 time: cursor,
                 status: "min_notice".to_string(),
-                label: format!("Min. notice ({}min)", min_notice),
+                label: tr1(
+                    lang,
+                    "troubleshoot-label-min-notice",
+                    "minutes",
+                    &min_notice.to_string(),
+                ),
+                detail: String::new(),
+            });
+            cursor = (tick_dt + tick_size).time();
+            continue;
+        }
+
+        // 2b. Check the rolling booking horizon
+        if beyond_horizon {
+            ticks.push(Tick {
+                time: cursor,
+                status: "beyond_horizon".to_string(),
+                label: tr1(
+                    lang,
+                    "troubleshoot-label-beyond-horizon",
+                    "days",
+                    &booking_horizon.unwrap_or(0).to_string(),
+                ),
                 detail: String::new(),
             });
             cursor = (tick_dt + tick_size).time();
@@ -15340,15 +16668,18 @@ async fn troubleshoot(
                 ticks.push(Tick {
                     time: cursor,
                     status: "buffer".to_string(),
-                    label: format!(
-                        "Buffer ({}min)",
-                        if tick_dt < *ev_s {
+                    label: tr1(
+                        lang,
+                        "troubleshoot-label-buffer",
+                        "minutes",
+                        &if tick_dt < *ev_s {
                             buf_before
                         } else {
                             buf_after
                         }
+                        .to_string(),
                     ),
-                    detail: format!("Around: {}", ev_label),
+                    detail: tr1(lang, "troubleshoot-detail-around", "label", ev_label),
                 });
             }
             cursor = (tick_dt + tick_size).time();
@@ -15375,15 +16706,23 @@ async fn troubleshoot(
                 ticks.push(Tick {
                     time: cursor,
                     status: "buffer".to_string(),
-                    label: format!(
-                        "Buffer ({}min)",
-                        if tick_dt < *bk_s {
+                    label: tr1(
+                        lang,
+                        "troubleshoot-label-buffer",
+                        "minutes",
+                        &if tick_dt < *bk_s {
                             buf_before
                         } else {
                             buf_after
                         }
+                        .to_string(),
                     ),
-                    detail: format!("Around: {} booking", bk_guest),
+                    detail: tr1(
+                        lang,
+                        "troubleshoot-detail-around-booking",
+                        "guest",
+                        bk_guest,
+                    ),
                 });
             }
             cursor = (tick_dt + tick_size).time();
@@ -15409,7 +16748,7 @@ async fn troubleshoot(
         ticks.push(Tick {
             time: cursor,
             status: "available".to_string(),
-            label: "Available".to_string(),
+            label: crate::i18n::translate(lang, "troubleshoot-label-available", None),
             detail: String::new(),
         });
         cursor = (tick_dt + tick_size).time();
@@ -15487,10 +16826,16 @@ async fn troubleshoot(
         .filter(|b| b.status != "available" && b.status != "outside")
         .map(|b| {
             let reason = match b.status.as_str() {
-                "busy_event" => format!("Calendar event: {}", b.label),
-                "booking" => format!("Booking: {}", b.label),
+                "busy_event" => tr1(
+                    lang,
+                    "troubleshoot-reason-calendar-event",
+                    "label",
+                    &b.label,
+                ),
+                "booking" => tr1(lang, "troubleshoot-reason-booking", "label", &b.label),
                 "buffer" => b.label.clone(),
                 "min_notice" => b.label.clone(),
+                "beyond_horizon" => b.label.clone(),
                 "resource_busy" => b.label.clone(),
                 _ => b.status.clone(),
             };
@@ -15552,6 +16897,7 @@ async fn troubleshoot(
             buf_after => buf_after,
             min_notice => min_notice,
             sidebar => sidebar_context(&auth_user, "troubleshoot"),
+            lang => auth_user.lang,
             impersonating => impersonating,
             impersonating_name => impersonating_name,
         })
@@ -15566,7 +16912,7 @@ async fn admin_dashboard(
     admin: crate::auth::AdminUser,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let current_user = &admin.0;
+    let current_user = &admin.user;
     let error_message = query.get("error").cloned().unwrap_or_default();
     let resource_notice = query.get("resource_notice").cloned().unwrap_or_default();
     let resource_error = query.get("resource_error").cloned().unwrap_or_default();
@@ -15872,6 +17218,73 @@ async fn admin_dashboard(
     // Flash banner after a "send test email" round-trip (?smtp_test=sent|error).
     let smtp_test_result = query.get("smtp_test").cloned().unwrap_or_default();
 
+    // SMS gateway status. `sms_provider` drives which set of labels the form
+    // shows; the labels themselves come from the provider registry so the
+    // template never learns a gateway's name.
+    let sms_status = crate::sms::load_status(&state.pool).await;
+    let (
+        sms_configured,
+        sms_provider,
+        sms_api_key,
+        sms_sender,
+        sms_base_url,
+        sms_default_country,
+        sms_daily_cap,
+        sms_enabled,
+        sms_from_env,
+        sms_error,
+    ) = match sms_status {
+        Ok(Some(status)) => (
+            true,
+            status.provider,
+            status.api_key,
+            status.sender,
+            status.base_url,
+            status.default_country_code,
+            status.daily_cap,
+            status.enabled,
+            status.from_env,
+            String::new(),
+        ),
+        Ok(None) => (
+            false,
+            crate::sms::kinds::TWILIO.to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            crate::sms::phone::DEFAULT_COUNTRY_CODE.to_string(),
+            0,
+            false,
+            false,
+            String::new(),
+        ),
+        Err(e) => (
+            false,
+            crate::sms::kinds::TWILIO.to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            crate::sms::phone::DEFAULT_COUNTRY_CODE.to_string(),
+            0,
+            false,
+            false,
+            e.to_string(),
+        ),
+    };
+
+    let (sms_cost_today, sms_cost_currency) = crate::sms::cost_today(&state.pool).await;
+    let sms_sent_today = crate::sms::sent_today(&state.pool).await;
+    let sms_allow_all_users: bool =
+        sqlx::query_scalar("SELECT sms_allow_all_users FROM auth_config WHERE id = 'singleton'")
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None)
+            .unwrap_or(false);
+
+    // Flash banner after a test round-trip (?sms_test=sent|checked|error).
+    let sms_test_result = query.get("sms_test").cloned().unwrap_or_default();
+    let sms_test_detail = query.get("sms_test_detail").cloned().unwrap_or_default();
+
     let tmpl = match state.templates.get_template("admin.html") {
         Ok(t) => t,
         Err(e) => return internal_error_html("template render", &e),
@@ -15947,6 +17360,7 @@ async fn admin_dashboard(
 
     Html(
         tmpl.render(context! {
+            lang => admin.lang,
             current_user_id => current_user.id,
             users => users_ctx,
             user_count => user_count,
@@ -15977,6 +17391,32 @@ async fn admin_dashboard(
             smtp_from_env => smtp_from_env,
             smtp_error => smtp_error,
             smtp_test_result => smtp_test_result,
+            sms_configured => sms_configured,
+            sms_provider => sms_provider,
+            sms_api_key => sms_api_key,
+            sms_sender => sms_sender,
+            sms_base_url => sms_base_url,
+            sms_default_country => sms_default_country,
+            sms_daily_cap => sms_daily_cap,
+            sms_sent_today => sms_sent_today,
+            sms_cost_today => format!("{:.2}", sms_cost_today),
+            sms_cost_currency => sms_cost_currency,
+            sms_allow_all_users => sms_allow_all_users,
+            sms_enabled => sms_enabled,
+            sms_from_env => sms_from_env,
+            sms_error => sms_error,
+            sms_test_result => sms_test_result,
+            sms_test_detail => sms_test_detail,
+            sms_supports_check => crate::sms::factory::provider_spec(&sms_provider)
+                .map(|spec| spec.supports_check)
+                .unwrap_or(false),
+            sms_trial_mode => sms_provider == crate::sms::kinds::TWILIO
+                && crate::sms::twilio::trial_mode_enabled(),
+            sms_providers => crate::sms::PROVIDER_SPECS,
+            sms_country_codes => crate::sms::phone::COUNTRY_CODES
+                .iter()
+                .map(|(code, label)| context! { code => code, label => label })
+                .collect::<Vec<_>>(),
             captcha_configured => captcha_configured,
             captcha_instance_url => captcha_instance_url,
             captcha_site_key => captcha_site_key,
@@ -16137,7 +17577,7 @@ async fn admin_create_resource(
     let cached = crate::resources::sync_resource(&state.pool, &id, &feed_url)
         .await
         .unwrap_or(0);
-    tracing::info!(resource_name = %name, admin = %_admin.0.email, "admin: resource created");
+    tracing::info!(resource_name = %name, admin = %_admin.user.email, "admin: resource created");
     admin_resources_redirect(&format!(
         "Resource \"{}\" added ({} event(s) cached).",
         name, cached
@@ -16239,7 +17679,7 @@ async fn admin_delete_resource(
         .bind(&resource_id)
         .execute(&state.pool)
         .await;
-    tracing::info!(resource_id = %resource_id, admin = %_admin.0.email, "admin: resource deleted");
+    tracing::info!(resource_id = %resource_id, admin = %_admin.user.email, "admin: resource deleted");
     admin_resources_redirect("Resource deleted.")
 }
 
@@ -16371,7 +17811,7 @@ async fn admin_toggle_role(
             .bind(&user_id)
             .execute(&state.pool)
             .await;
-        tracing::info!(target_user = %user_id, new_role = %new_role, admin = %_admin.0.email, "admin: role changed");
+        tracing::info!(target_user = %user_id, new_role = %new_role, admin = %_admin.user.email, "admin: role changed");
     }
 
     Redirect::to("/dashboard/admin").into_response()
@@ -16402,7 +17842,7 @@ async fn admin_toggle_enabled(
                 .bind(&user_id)
                 .execute(&state.pool)
                 .await;
-        tracing::info!(target_user = %user_id, enabled = %new_enabled, admin = %_admin.0.email, "admin: user toggled");
+        tracing::info!(target_user = %user_id, enabled = %new_enabled, admin = %_admin.user.email, "admin: user toggled");
     }
 
     Redirect::to("/dashboard/admin").into_response()
@@ -16418,7 +17858,7 @@ async fn admin_delete_user(
     if let Err(resp) = verify_csrf_token(&headers, &csrf._csrf) {
         return resp;
     }
-    let admin_user = &admin.0;
+    let admin_user = &admin.user;
     let avatars_dir = state.data_dir.join("avatars");
     match crate::auth::delete_user(
         &state.pool,
@@ -16467,7 +17907,7 @@ async fn admin_update_auth(
     .execute(&state.pool)
     .await;
 
-    tracing::info!(admin = %_admin.0.email, "admin: auth config updated");
+    tracing::info!(admin = %_admin.user.email, "admin: auth config updated");
 
     Redirect::to("/dashboard/admin").into_response()
 }
@@ -16539,7 +17979,7 @@ async fn admin_update_accent(
     let new_css = build_theme_css(&state.pool).await;
     *state.theme_css.write().await = new_css;
 
-    tracing::info!(admin = %_admin.0.email, theme = %theme, "admin: theme updated");
+    tracing::info!(admin = %_admin.user.email, theme = %theme, "admin: theme updated");
 
     Redirect::to("/dashboard/admin").into_response()
 }
@@ -16607,7 +18047,7 @@ async fn admin_update_oidc(
         .await;
     }
 
-    tracing::info!(admin = %_admin.0.email, "admin: OIDC config updated");
+    tracing::info!(admin = %_admin.user.email, "admin: OIDC config updated");
 
     Redirect::to("/dashboard/admin").into_response()
 }
@@ -16661,7 +18101,7 @@ async fn admin_update_google_oauth2(
         .await;
     }
 
-    tracing::info!(admin = %_admin.0.email, "admin: Google OAuth2 config updated");
+    tracing::info!(admin = %_admin.user.email, "admin: Google OAuth2 config updated");
     Redirect::to("/dashboard/admin").into_response()
 }
 
@@ -16750,7 +18190,12 @@ async fn google_callback(
         .unwrap_or_default();
     let query_state = query.state.unwrap_or_default();
     if stored_state.is_empty() || stored_state != query_state {
-        return Html("Invalid state parameter. Please try again.".to_string()).into_response();
+        return Html(crate::i18n::translate(
+            auth_user.lang,
+            "error-oauth-invalid-state",
+            None,
+        ))
+        .into_response();
     }
 
     // Cross-tab defense-in-depth: the user cookie set at /connect must match
@@ -16775,7 +18220,14 @@ async fn google_callback(
 
     let code = match query.code {
         Some(c) => c,
-        None => return Html("No authorization code received.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "error-oauth-no-code",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     // Load Google OAuth2 credentials
@@ -16788,7 +18240,14 @@ async fn google_callback(
 
     let (client_id, client_secret_enc) = match creds {
         Some(c) => c,
-        None => return Html("Google OAuth2 not configured.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "error-oauth-not-configured",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     // The stored Google OAuth2 client secret is encrypted at rest; the
@@ -16845,38 +18304,90 @@ async fn google_callback(
 
     let account_id = match account {
         Some((id,)) => id,
-        None => return Html("No scheduling account found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "error-no-scheduling-account",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     // Encrypt tokens
     let access_token_enc = match crate::crypto::encrypt_password(&state.secret_key, &access_token) {
         Ok(enc) => enc,
-        Err(_) => return Html("Encryption error.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "form-error-encryption",
+                None,
+            ))
+            .into_response()
+        }
     };
     let refresh_token_enc = match crate::crypto::encrypt_password(&state.secret_key, &refresh_token)
     {
         Ok(enc) => enc,
-        Err(_) => return Html("Encryption error.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(
+                auth_user.lang,
+                "form-error-encryption",
+                None,
+            ))
+            .into_response()
+        }
     };
     let expires_at = chrono::Utc::now() + chrono::Duration::seconds(expires_in);
 
-    // Create the CalDAV source
-    let source_id = uuid::Uuid::new_v4().to_string();
-    let _ = sqlx::query(
-        "INSERT INTO caldav_sources (id, account_id, name, url, username, auth_type, oauth2_provider, access_token_enc, refresh_token_enc, token_expires_at)
-         VALUES (?, ?, 'Google Calendar', ?, ?, 'oauth2', 'google', ?, ?, ?)",
+    // Reconnecting to a Google account that is already linked must refresh the
+    // existing source's tokens, not create a duplicate. A Google CalDAV source
+    // is uniquely identified by (account, google account email) — encoded in the
+    // per-user caldav_url — so match on that before deciding insert vs. update.
+    let existing_source: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM caldav_sources WHERE account_id = ? AND auth_type = 'oauth2' AND oauth2_provider = 'google' AND url = ? LIMIT 1",
     )
-    .bind(&source_id)
     .bind(&account_id)
     .bind(&caldav_url)
-    .bind(&google_email)
-    .bind(&access_token_enc)
-    .bind(&refresh_token_enc)
-    .bind(expires_at.to_rfc3339())
-    .execute(&state.pool)
-    .await;
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
 
-    tracing::info!(user = %auth_user.user.email, google_email = %google_email, "Google Calendar source added via OAuth2");
+    let source_id = match existing_source {
+        Some((id,)) => {
+            // Reconnect: refresh the stored tokens on the existing source.
+            let _ = sqlx::query(
+                "UPDATE caldav_sources SET access_token_enc = ?, refresh_token_enc = ?, token_expires_at = ? WHERE id = ?",
+            )
+            .bind(&access_token_enc)
+            .bind(&refresh_token_enc)
+            .bind(expires_at.to_rfc3339())
+            .bind(&id)
+            .execute(&state.pool)
+            .await;
+            tracing::info!(user = %auth_user.user.email, google_email = %google_email, "Google Calendar source reconnected via OAuth2");
+            id
+        }
+        None => {
+            // First-time connect: create the CalDAV source.
+            let source_id = uuid::Uuid::new_v4().to_string();
+            let _ = sqlx::query(
+                "INSERT INTO caldav_sources (id, account_id, name, url, username, auth_type, oauth2_provider, access_token_enc, refresh_token_enc, token_expires_at)
+                 VALUES (?, ?, 'Google Calendar', ?, ?, 'oauth2', 'google', ?, ?, ?)",
+            )
+            .bind(&source_id)
+            .bind(&account_id)
+            .bind(&caldav_url)
+            .bind(&google_email)
+            .bind(&access_token_enc)
+            .bind(&refresh_token_enc)
+            .bind(expires_at.to_rfc3339())
+            .execute(&state.pool)
+            .await;
+            tracing::info!(user = %auth_user.user.email, google_email = %google_email, "Google Calendar source added via OAuth2");
+            source_id
+        }
+    };
 
     // Auto-sync
     let (_, calendar_count) = run_sync_for_source(
@@ -17013,7 +18524,7 @@ async fn admin_update_general(
     // Refresh the process-global cache so the change takes effect immediately.
     crate::settings::load_from_db(&state.pool).await;
 
-    tracing::info!(admin = %_admin.0.email, "admin: general settings updated");
+    tracing::info!(admin = %_admin.user.email, "admin: general settings updated");
     Redirect::to("/dashboard/admin").into_response()
 }
 
@@ -17074,7 +18585,7 @@ async fn admin_update_captcha(
     *state.captcha_config.write().await = new_config;
     *state.csp.write().await = new_csp;
 
-    tracing::info!(admin = %_admin.0.email, "admin: captcha config updated");
+    tracing::info!(admin = %_admin.user.email, "admin: captcha config updated");
 
     Redirect::to("/dashboard/admin").into_response()
 }
@@ -17143,8 +18654,9 @@ async fn admin_update_smtp(
 
     let tls_mode = match form.tls_mode.as_deref().map(str::trim) {
         Some("tls") => "tls",
+        Some("none") => "none",
         Some("starttls") | Some("") | None => "starttls",
-        Some(_) => return redirect_err("TLS mode must be 'starttls' or 'tls'."),
+        Some(_) => return redirect_err("TLS mode must be 'starttls', 'tls' or 'none'."),
     };
 
     let username = form.username.unwrap_or_default().trim().to_string();
@@ -17238,7 +18750,7 @@ async fn admin_update_smtp(
         return internal_error_response("save smtp config", &e);
     }
 
-    tracing::info!(admin = %_admin.0.email, "admin: smtp config updated");
+    tracing::info!(admin = %_admin.user.email, "admin: smtp config updated");
     Redirect::to("/dashboard/admin").into_response()
 }
 
@@ -17268,7 +18780,7 @@ async fn admin_update_smtp_test(
                 Some(t)
             }
         })
-        .unwrap_or_else(|| admin.0.email.clone());
+        .unwrap_or_else(|| admin.user.email.clone());
 
     let config = match crate::email::load_smtp_config(&state.pool, &state.secret_key).await {
         Ok(Some(c)) => c,
@@ -17283,11 +18795,11 @@ async fn admin_update_smtp_test(
 
     match crate::email::send_test_email(&config, &to).await {
         Ok(()) => {
-            tracing::info!(admin = %admin.0.email, %to, "admin: smtp test email sent");
+            tracing::info!(admin = %admin.user.email, %to, "admin: smtp test email sent");
             Redirect::to("/dashboard/admin?smtp_test=sent").into_response()
         }
         Err(e) => {
-            tracing::warn!(admin = %admin.0.email, error = %e, "admin: smtp test email failed");
+            tracing::warn!(admin = %admin.user.email, error = %e, "admin: smtp test email failed");
             Redirect::to("/dashboard/admin?smtp_test=error").into_response()
         }
     }
@@ -17321,7 +18833,364 @@ async fn admin_update_smtp_clear(
         return internal_error_response("clear smtp config", &e);
     }
 
-    tracing::info!(admin = %_admin.0.email, "admin: smtp config cleared");
+    tracing::info!(admin = %_admin.user.email, "admin: smtp config cleared");
+    Redirect::to("/dashboard/admin").into_response()
+}
+
+// --- SMS settings (database-backed, editable from the admin panel) ---
+//
+// Deliberately mirrors the SMTP settings above: env-var override, DB singleton
+// row, "keep current" pattern on the secret field, AES-256-GCM at rest via
+// crate::crypto. The form is provider-agnostic: the same four inputs are
+// relabelled per gateway from `sms::ProviderSpec`, so adding a gateway needs no
+// change here. SMS stays entirely opt-in: with no config row, the event-type
+// toggle simply has nothing to send through.
+
+#[derive(Deserialize)]
+struct AdminSmsForm {
+    _csrf: Option<String>,
+    provider: Option<String>,
+    /// Non-secret account identifier (Twilio's Account SID). Unused by gateways
+    /// that authenticate with a bare token.
+    api_key: Option<String>,
+    /// Leave empty to keep the currently stored secret (keep-current pattern).
+    api_secret: Option<String>,
+    sender: Option<String>,
+    /// Region or self-hosted endpoint, and the target URL for the webhook provider.
+    base_url: Option<String>,
+    /// Default country calling code used to normalise guest-entered local numbers.
+    default_country_code: Option<String>,
+    /// Instance-wide messages/day ceiling; empty or 0 means no limit.
+    daily_cap: Option<String>,
+    /// HTML checkbox: present (any value) when checked, absent when unchecked.
+    enabled: Option<String>,
+}
+
+async fn admin_update_sms(
+    State(state): State<Arc<AppState>>,
+    _admin: crate::auth::AdminUser,
+    headers: HeaderMap,
+    Form(form): Form<AdminSmsForm>,
+) -> impl IntoResponse {
+    if let Err(resp) = verify_csrf_token(&headers, &form._csrf) {
+        return resp;
+    }
+
+    // Defensive guard: when the env block governs, the DB config is shadowed
+    // and the UI form is locked. Refuse to write so the two channels never diverge.
+    if crate::sms::sms_env_active() {
+        return Redirect::to("/dashboard/admin").into_response();
+    }
+
+    let redirect_err = |msg: &str| {
+        let encoded = urlencoding::encode(msg).into_owned();
+        Redirect::to(&format!("/dashboard/admin?error={}", encoded)).into_response()
+    };
+
+    let provider = form.provider.unwrap_or_default().trim().to_string();
+    let api_key = form.api_key.unwrap_or_default().trim().to_string();
+    let sender = form.sender.unwrap_or_default().trim().to_string();
+    let base_url = form.base_url.unwrap_or_default().trim().to_string();
+    let default_country_code = form
+        .default_country_code
+        .unwrap_or_else(|| crate::sms::phone::DEFAULT_COUNTRY_CODE.to_string())
+        .trim()
+        .to_string();
+    let enabled = form.enabled.is_some();
+    let daily_cap: i64 = form
+        .daily_cap
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+        .max(0);
+
+    let api_secret = form.api_secret.unwrap_or_default();
+    let secret_provided = !api_secret.trim().is_empty();
+
+    let existing: Option<(String, Option<String>)> =
+        match sqlx::query_as("SELECT id, api_secret_enc FROM sms_config LIMIT 1")
+            .fetch_optional(&state.pool)
+            .await
+        {
+            Ok(row) => row,
+            Err(e) => return internal_error_response("check existing sms config", &e),
+        };
+
+    // Switching gateway must come with that gateway's own credential: keeping
+    // the stored one would silently save, say, a Twilio auth token as a
+    // GatewayAPI token and only fail at send time, inside a booking.
+    let previous_provider: Option<String> =
+        match sqlx::query_scalar("SELECT provider FROM sms_config LIMIT 1")
+            .fetch_optional(&state.pool)
+            .await
+        {
+            Ok(row) => row,
+            Err(e) => return internal_error_response("check existing sms provider", &e),
+        };
+    let switching_provider = previous_provider
+        .as_deref()
+        .is_some_and(|prev| prev != provider);
+    if switching_provider && !secret_provided && provider != crate::sms::kinds::WEBHOOK {
+        return redirect_err("Switching SMS gateway requires entering that gateway's credential.");
+    }
+
+    // Validate the configuration as it will actually be stored, secret
+    // included, so a keep-current save of an incomplete row still fails loudly.
+    let effective_secret = if secret_provided {
+        api_secret.trim().to_string()
+    } else if switching_provider {
+        String::new()
+    } else {
+        match existing.as_ref().and_then(|(_, enc)| enc.as_deref()) {
+            Some(enc) if !enc.is_empty() => {
+                crate::crypto::decrypt_password(&state.secret_key, enc).unwrap_or_default()
+            }
+            _ => String::new(),
+        }
+    };
+
+    let candidate = crate::sms::SmsConfig {
+        provider: provider.clone(),
+        api_key: api_key.clone(),
+        api_secret: effective_secret,
+        sender: sender.clone(),
+        base_url: base_url.clone(),
+        default_country_code: default_country_code.clone(),
+        daily_cap,
+    };
+    if let Err(e) = crate::sms::factory::validate_config(&candidate) {
+        return redirect_err(&format!("SMS settings: {}.", e));
+    }
+
+    // A from-number is a phone number; an alphanumeric sender ID is not, so
+    // only numeric senders are held to E.164.
+    if sender.starts_with('+') && !crate::sms::phone::is_e164(&sender) {
+        return redirect_err(
+            "A numeric SMS sender must be in international format, e.g. +15551234567.",
+        );
+    }
+
+    let result = match existing {
+        // A gateway switch always rewrites the secret column, even when the
+        // field was left empty (only the credential-less webhook can get
+        // here): carrying the previous gateway's secret over would otherwise
+        // sign webhook calls with, say, a Twilio auth token.
+        Some((id, _)) if secret_provided || switching_provider => {
+            let api_secret_enc = if secret_provided {
+                match crate::crypto::encrypt_password(&state.secret_key, api_secret.trim()) {
+                    Ok(s) => Some(s),
+                    Err(e) => return internal_error_response("encrypt sms secret", &e),
+                }
+            } else {
+                None
+            };
+            sqlx::query(
+                "UPDATE sms_config SET provider = ?, api_key = ?, api_secret_enc = ?, sender = ?, base_url = ?, default_country_code = ?, daily_cap = ?, enabled = ? WHERE id = ?",
+            )
+            .bind(&provider)
+            .bind(&api_key)
+            .bind(&api_secret_enc)
+            .bind(&sender)
+            .bind(&base_url)
+            .bind(&default_country_code)
+            .bind(daily_cap)
+            .bind(enabled)
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+        }
+        Some((id, _)) => {
+            // Keep-current: do not touch api_secret_enc. Only reachable when
+            // the gateway is unchanged (or is the credential-less webhook),
+            // so the stored secret still belongs to this gateway.
+            sqlx::query(
+                "UPDATE sms_config SET provider = ?, api_key = ?, sender = ?, base_url = ?, default_country_code = ?, daily_cap = ?, enabled = ? WHERE id = ?",
+            )
+            .bind(&provider)
+            .bind(&api_key)
+            .bind(&sender)
+            .bind(&base_url)
+            .bind(&default_country_code)
+            .bind(daily_cap)
+            .bind(enabled)
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+        }
+        None => {
+            let api_secret_enc = if secret_provided {
+                match crate::crypto::encrypt_password(&state.secret_key, api_secret.trim()) {
+                    Ok(s) => Some(s),
+                    Err(e) => return internal_error_response("encrypt sms secret", &e),
+                }
+            } else {
+                None
+            };
+            sqlx::query(
+                "INSERT INTO sms_config (id, provider, api_key, api_secret_enc, sender, base_url, default_country_code, daily_cap, enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&provider)
+            .bind(&api_key)
+            .bind(&api_secret_enc)
+            .bind(&sender)
+            .bind(&base_url)
+            .bind(&default_country_code)
+            .bind(daily_cap)
+            .bind(enabled)
+            .execute(&state.pool)
+            .await
+        }
+    };
+
+    if let Err(e) = result {
+        return internal_error_response("save sms config", &e);
+    }
+
+    tracing::info!(admin = %_admin.user.email, provider = %provider, "admin: sms config updated");
+    Redirect::to("/dashboard/admin").into_response()
+}
+
+#[derive(Deserialize)]
+struct AdminSmsTestForm {
+    _csrf: Option<String>,
+    to: Option<String>,
+}
+
+/// Send a real test message, or check the credentials for free when the
+/// gateway supports it and no recipient was given.
+async fn admin_update_sms_test(
+    State(state): State<Arc<AppState>>,
+    admin: crate::auth::AdminUser,
+    headers: HeaderMap,
+    Form(form): Form<AdminSmsTestForm>,
+) -> impl IntoResponse {
+    if let Err(resp) = verify_csrf_token(&headers, &form._csrf) {
+        return resp;
+    }
+
+    let redirect = |outcome: &str, detail: &str| {
+        let encoded = urlencoding::encode(detail).into_owned();
+        Redirect::to(&format!(
+            "/dashboard/admin?sms_test={}&sms_test_detail={}",
+            outcome, encoded
+        ))
+        .into_response()
+    };
+
+    let config = match crate::sms::load_config(&state.pool, &state.secret_key).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return redirect("error", "SMS is not configured."),
+        Err(e) => {
+            tracing::warn!(error = %e, "admin: SMS test could not load config");
+            return redirect("error", "Could not load the SMS configuration.");
+        }
+    };
+
+    let to = form
+        .to
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(to) = to else {
+        // No recipient: verify the credentials instead of sending.
+        return match crate::sms::check(&config).await {
+            Ok(()) => {
+                tracing::info!(admin = %admin.user.email, provider = %config.provider, "admin: SMS credentials verified");
+                redirect("checked", "Credentials accepted by the gateway.")
+            }
+            Err(e) => {
+                tracing::warn!(admin = %admin.user.email, provider = %config.provider, error = %e, "admin: SMS credential check failed");
+                redirect("error", &e.to_string())
+            }
+        };
+    };
+
+    let to = match crate::sms::phone::normalize(&to, &config.default_country_code) {
+        Some(number) => number,
+        None => return redirect("error", "That is not a usable phone number."),
+    };
+
+    match crate::sms::send(&config, &to, "calrs test message. Your SMS gateway works.").await {
+        Ok(_) => {
+            tracing::info!(admin = %admin.user.email, provider = %config.provider, %to, "admin: test SMS sent");
+            redirect("sent", "Test message accepted by the gateway.")
+        }
+        Err(e) => {
+            tracing::warn!(admin = %admin.user.email, provider = %config.provider, error = %e, "admin: test SMS failed");
+            redirect("error", &e.to_string())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AdminSmsPolicyForm {
+    _csrf: Option<String>,
+    /// HTML checkbox: present when any user may put an event type into an
+    /// SMS-sending mode, absent for admins only.
+    allow_all_users: Option<String>,
+}
+
+/// Who may enable SMS on an event type.
+///
+/// Separate from the gateway settings on purpose: it is an instance policy,
+/// not a credential, so it stays editable even when the `CALRS_SMS_*` block
+/// governs the gateway itself.
+async fn admin_update_sms_policy(
+    State(state): State<Arc<AppState>>,
+    _admin: crate::auth::AdminUser,
+    headers: HeaderMap,
+    Form(form): Form<AdminSmsPolicyForm>,
+) -> impl IntoResponse {
+    if let Err(resp) = verify_csrf_token(&headers, &form._csrf) {
+        return resp;
+    }
+
+    let allow_all = form.allow_all_users.is_some();
+    if let Err(e) =
+        sqlx::query("UPDATE auth_config SET sms_allow_all_users = ? WHERE id = 'singleton'")
+            .bind(allow_all)
+            .execute(&state.pool)
+            .await
+    {
+        return internal_error_response("save sms policy", &e);
+    }
+
+    tracing::info!(admin = %_admin.user.email, allow_all, "admin: sms event-type policy updated");
+    Redirect::to("/dashboard/admin").into_response()
+}
+
+#[derive(Deserialize)]
+struct AdminSmsClearForm {
+    _csrf: Option<String>,
+}
+
+async fn admin_update_sms_clear(
+    State(state): State<Arc<AppState>>,
+    _admin: crate::auth::AdminUser,
+    headers: HeaderMap,
+    Form(form): Form<AdminSmsClearForm>,
+) -> impl IntoResponse {
+    if let Err(resp) = verify_csrf_token(&headers, &form._csrf) {
+        return resp;
+    }
+
+    // Same guard as admin_update_sms: when the env block governs, the DB
+    // config is shadowed and the UI hides this button. Refuse the write.
+    if crate::sms::sms_env_active() {
+        return Redirect::to("/dashboard/admin").into_response();
+    }
+
+    if let Err(e) = sqlx::query("DELETE FROM sms_config")
+        .execute(&state.pool)
+        .await
+    {
+        return internal_error_response("clear sms config", &e);
+    }
+
+    tracing::info!(admin = %_admin.user.email, "admin: sms config cleared");
     Redirect::to("/dashboard/admin").into_response()
 }
 
@@ -17364,7 +19233,7 @@ async fn admin_update_jitsi(
     *state.meeting_config.write().await =
         meeting::load_config(&state.pool, &state.secret_key).await;
 
-    tracing::info!(admin = %_admin.0.email, "admin: jitsi config updated");
+    tracing::info!(admin = %_admin.user.email, "admin: jitsi config updated");
     Redirect::to("/dashboard/admin").into_response()
 }
 
@@ -17439,7 +19308,7 @@ async fn admin_update_meeting_webhook(
     *state.meeting_config.write().await =
         meeting::load_config(&state.pool, &state.secret_key).await;
 
-    tracing::info!(admin = %_admin.0.email, "admin: meeting webhook config updated");
+    tracing::info!(admin = %_admin.user.email, "admin: meeting webhook config updated");
     Redirect::to("/dashboard/admin").into_response()
 }
 
@@ -17588,6 +19457,56 @@ async fn serve_font_inter_latin_ext() -> impl IntoResponse {
         .into_response()
 }
 
+/// Vendored intl-tel-input bundle, baked into the binary and served
+/// same-origin so a booking page never reaches a CDN. See
+/// `assets/intl-tel-input/README.md` for the two licences that apply.
+///
+/// One handler with an exact-match allowlist rather than a file server: the
+/// bundle is seven known files, and matching them by name means no request
+/// path can address anything else. The stylesheet references the images by
+/// flat relative URL, which is why they all share this one prefix.
+async fn serve_intl_tel_input_asset(Path(file): Path<String>) -> impl IntoResponse {
+    let (bytes, content_type): (&'static [u8], &str) = match file.as_str() {
+        "intlTelInput.min.js" => (
+            include_bytes!("../../assets/intl-tel-input/intlTelInput.min.js"),
+            "application/javascript; charset=utf-8",
+        ),
+        "intlTelInput.min.css" => (
+            include_bytes!("../../assets/intl-tel-input/intlTelInput.min.css"),
+            "text/css; charset=utf-8",
+        ),
+        "utils.js" => (
+            include_bytes!("../../assets/intl-tel-input/utils.js"),
+            "application/javascript; charset=utf-8",
+        ),
+        "flags.webp" => (
+            include_bytes!("../../assets/intl-tel-input/flags.webp"),
+            "image/webp",
+        ),
+        "flags@2x.webp" => (
+            include_bytes!("../../assets/intl-tel-input/flags@2x.webp"),
+            "image/webp",
+        ),
+        "globe.webp" => (
+            include_bytes!("../../assets/intl-tel-input/globe.webp"),
+            "image/webp",
+        ),
+        "globe@2x.webp" => (
+            include_bytes!("../../assets/intl-tel-input/globe@2x.webp"),
+            "image/webp",
+        ),
+        _ => return axum::http::StatusCode::NOT_FOUND.into_response(),
+    };
+
+    axum::response::Response::builder()
+        .status(200)
+        .header("Content-Type", content_type)
+        .header("Cache-Control", "public, max-age=31536000, immutable")
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
+        .into_response()
+}
+
 async fn admin_upload_logo(
     State(state): State<Arc<AppState>>,
     _admin: crate::auth::AdminUser,
@@ -17650,7 +19569,7 @@ async fn admin_update_company_link(
     // stored XSS.
     if !link.is_empty() && !is_safe_company_link(&link) {
         tracing::warn!(
-            admin = %_admin.0.email,
+            admin = %_admin.user.email,
             "admin: company_link rejected (only http/https schemes allowed)"
         );
         let msg =
@@ -17680,7 +19599,7 @@ async fn admin_impersonate(
     if let Err(resp) = verify_csrf_token(&headers, &csrf._csrf) {
         return resp;
     }
-    tracing::warn!(admin = %_admin.0.email, target = %user_id, "admin: impersonation started");
+    tracing::warn!(admin = %_admin.user.email, target = %user_id, "admin: impersonation started");
     let cookie = format!(
         "__Host-calrs_impersonate={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
         user_id,
@@ -17755,37 +19674,19 @@ fn render_token_error(
     _token: &str,
     already: Option<(String,)>,
 ) -> axum::response::Response {
-    let lang = crate::i18n::detect_from_headers(headers);
-    let (title, message) = match already {
-        Some((status,)) if status == "confirmed" => (
-            "Already approved",
-            "This booking has already been approved.",
-        ),
-        Some((status,)) if status == "declined" => (
-            "Already declined",
-            "This booking has already been declined.",
-        ),
-        Some((status,)) if status == "cancelled" => {
-            ("Booking cancelled", "This booking was cancelled.")
+    let (title_key, message_key) = match already {
+        Some((status,)) if status == "confirmed" => {
+            ("bae-title-already-approved", "bae-body-already-approved")
         }
-        _ => (
-            "Invalid link",
-            "This approval link is invalid or has expired.",
-        ),
+        Some((status,)) if status == "declined" => {
+            ("bae-title-already-declined", "bae-body-already-declined")
+        }
+        Some((status,)) if status == "cancelled" => {
+            ("bae-title-booking-cancelled", "bae-body-was-cancelled")
+        }
+        _ => ("bae-title-invalid-link", "bae-body-approval-link-invalid"),
     };
-
-    let tmpl = match state.templates.get_template("booking_action_error.html") {
-        Ok(t) => t,
-        Err(e) => return internal_error_response("internal", &e),
-    };
-    let rendered = tmpl
-        .render(context! {
-            title,
-            message,
-            lang => lang,
-        })
-        .unwrap_or_else(|e| internal_error_body("template render", &e));
-    Html(rendered).into_response()
+    render_booking_action_error_keys(state, headers, title_key, message_key)
 }
 
 async fn approve_booking_form(
@@ -17847,9 +19748,10 @@ async fn approve_booking_by_token(
 ) -> impl IntoResponse {
     let lang = crate::i18n::detect_from_headers(&headers);
     // Look up booking by confirm_token
-    let booking: Option<(String, String, String, String, String, String, String, String, String, Option<String>, Option<String>, String, Option<String>, String)> =
+    #[allow(clippy::type_complexity)]
+    let booking: Option<(String, String, String, String, String, String, String, String, String, Option<String>, Option<String>, String, Option<String>, String, Option<String>, String)> =
         sqlx::query_as(
-            "SELECT b.id, b.uid, b.guest_name, b.guest_email, b.start_at, b.end_at, et.title, a.user_id, u.name, et.location_value, b.cancel_token, COALESCE(b.guest_timezone, 'UTC'), b.reschedule_token, b.event_type_id
+            "SELECT b.id, b.uid, b.guest_name, b.guest_email, b.start_at, b.end_at, et.title, a.user_id, u.name, et.location_value, b.cancel_token, COALESCE(b.guest_timezone, 'UTC'), b.reschedule_token, b.event_type_id, b.guest_phone, et.sms_phone_mode
              FROM bookings b
              JOIN event_types et ON et.id = b.event_type_id
              JOIN accounts a ON a.id = et.account_id
@@ -17876,6 +19778,8 @@ async fn approve_booking_by_token(
         guest_timezone,
         reschedule_token,
         event_type_id,
+        guest_phone,
+        sms_phone_mode,
     ) = match booking {
         Some(b) => b,
         None => {
@@ -17921,11 +19825,11 @@ async fn approve_booking_by_token(
             {
                 crate::resources::ResourceCheck::Busy => {
                     tracing::warn!(booking_id = %bid, "approval refused: required resource no longer available");
-                    return render_booking_action_error(
+                    return render_booking_action_error_keys(
                         &state,
                         &headers,
-                        "Cannot approve this booking",
-                        "A required resource is no longer available for this time. Ask the guest to pick another slot.",
+                        "bae-title-cannot-approve",
+                        "bae-body-resource-gone",
                     );
                 }
                 crate::resources::ResourceCheck::Free { assigned } => {
@@ -17959,13 +19863,29 @@ async fn approve_booking_by_token(
         booking_strings_in_guest_tz(&start_at, &end_at, stored_tz, guest_tz_parsed);
     let date_label = format_date_label(&date, lang);
 
-    // Get host email for BookingDetails
-    let host_email: String =
-        sqlx::query_scalar("SELECT COALESCE(booking_email, email) FROM users WHERE id = ?")
-            .bind(&user_id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap_or_default();
+    // Host side for BookingDetails: resolved from the booking so the ORGANIZER
+    // matches the calendar the event is written to. Approving through the email
+    // token used to stamp the event type owner even for a booking assigned to
+    // another member, which later made Google CalDAV 403 the reschedule PUT.
+    // See `booking_host_identity`.
+    let (host_name, host_email) = match booking_host_identity(&state.pool, &uid).await {
+        Some(identity) => identity,
+        None => {
+            tracing::warn!(
+                uid = %uid,
+                user_id = %user_id,
+                "could not resolve the booking's host identity; falling back to the event type owner"
+            );
+            (
+                host_name,
+                sqlx::query_scalar("SELECT COALESCE(booking_email, email) FROM users WHERE id = ?")
+                    .bind(&user_id)
+                    .fetch_one(&state.pool)
+                    .await
+                    .unwrap_or_default(),
+            )
+        }
+    };
 
     // Status is now 'confirmed' (we just transitioned it). Generate the
     // auto meeting URL if the event type uses one; otherwise fall back to
@@ -17982,6 +19902,14 @@ async fn approve_booking_by_token(
     )
     .await;
 
+    let guest_language: Option<String> =
+        sqlx::query_scalar("SELECT language FROM bookings WHERE id = ?")
+            .bind(&bid)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None)
+            .flatten();
+
     let details = crate::email::BookingDetails {
         event_title: event_title.clone(),
         date: date.clone(),
@@ -17997,6 +19925,10 @@ async fn approve_booking_by_token(
         location: location_display,
         reminder_minutes: None,
         additional_attendees: vec![],
+        // The guest booked in their own language; the host approving here may
+        // well be browsing in another one, so this comes from the booking row
+        // rather than from the approver's Accept-Language.
+        guest_language,
         host_timezone: stored_tz.name().to_string(),
         resource_name: booking_resource_label(&state.pool, &uid).await,
         ..Default::default()
@@ -18050,6 +19982,23 @@ async fn approve_booking_by_token(
         }
     }
 
+    // Confirmation SMS to the guest, now that the booking is confirmed. This
+    // is the deferred half of the booking flow: a pending booking stays silent
+    // until the host approves it here.
+    if let Some(ctx) = crate::sms::SmsContext::for_booking(
+        &details,
+        guest_phone.as_deref(),
+        crate::sms::collects_phone(&sms_phone_mode),
+    ) {
+        crate::sms::notify_guest(
+            &state.pool,
+            &state.secret_key,
+            crate::sms::SmsEvent::Confirmed,
+            ctx,
+        )
+        .await;
+    }
+
     let tmpl = match state.templates.get_template("booking_approved.html") {
         Ok(t) => t,
         Err(e) => return internal_error_response("internal", &e),
@@ -18090,16 +20039,12 @@ async fn decline_booking_form(
     let (guest_name, guest_email, start_at, end_at, event_title) = match booking {
         Some(b) => b,
         None => {
-            let tmpl = match state.templates.get_template("booking_action_error.html") {
-                Ok(t) => t,
-                Err(e) => return internal_error_response("internal", &e),
-            };
-            let rendered = tmpl.render(context! {
-                title => "Invalid link",
-                message => "This decline link is invalid, has expired, or the booking has already been processed.",
-                lang => lang,
-            }).unwrap_or_else(|e| internal_error_body("template render", &e));
-            return Html(rendered).into_response();
+            return render_booking_action_error_keys(
+                &state,
+                &headers,
+                "bae-title-invalid-link",
+                "bae-body-decline-link-invalid",
+            );
         }
     };
 
@@ -18176,16 +20121,12 @@ async fn decline_booking_by_token(
     ) = match booking {
         Some(b) => b,
         None => {
-            let tmpl = match state.templates.get_template("booking_action_error.html") {
-                Ok(t) => t,
-                Err(e) => return internal_error_response("internal", &e),
-            };
-            let rendered = tmpl.render(context! {
-                    title => "Invalid link",
-                    message => "This decline link is invalid, has expired, or the booking has already been processed.",
-                    lang => lang,
-                }).unwrap_or_else(|e| internal_error_body("template render", &e));
-            return Html(rendered).into_response();
+            return render_booking_action_error_keys(
+                &state,
+                &headers,
+                "bae-title-invalid-link",
+                "bae-body-decline-link-invalid",
+            );
         }
     };
 
@@ -18349,6 +20290,108 @@ fn check_notice_window(
     Some(Html(rendered).into_response())
 }
 
+/// Serve the booking as an iCalendar file, addressed by the guest's own cancel
+/// token.
+///
+/// The confirmation email already attaches one, but the guest is looking at the
+/// confirmation *page* at the moment they want to add it, and an instance with
+/// no SMTP configured never sends that email at all.
+async fn booking_ics(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+) -> axum::response::Response {
+    #[allow(clippy::type_complexity)]
+    let booking: Option<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT b.uid, b.guest_name, b.guest_email, COALESCE(b.guest_timezone, 'UTC'), \
+                b.start_at, b.end_at, et.title, u.name, COALESCE(u.booking_email, u.email), \
+                COALESCE(NULLIF(b.meeting_url, ''), et.location_value), et.id, b.notes
+             FROM bookings b
+             JOIN event_types et ON et.id = b.event_type_id
+             JOIN accounts a ON a.id = et.account_id
+             JOIN users u ON u.id = COALESCE(b.assigned_user_id, a.user_id)
+             WHERE b.cancel_token = ? AND b.status IN ('confirmed', 'pending')",
+    )
+    .bind(&token)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+
+    let Some((
+        uid,
+        guest_name,
+        guest_email,
+        guest_timezone,
+        start_at,
+        end_at,
+        event_title,
+        host_name,
+        host_email,
+        location,
+        et_id,
+        notes,
+    )) = booking
+    else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            "This booking is no longer available.",
+        )
+            .into_response();
+    };
+
+    // start_at/end_at are stored in the event type's tz; the ICS carries
+    // guest-local wall-clock like every other consumer. See #101.
+    let stored_tz = get_host_tz(&state.pool, &et_id).await;
+    let guest_tz_parsed = guest_timezone.parse::<Tz>().unwrap_or(Tz::UTC);
+    let (date, start_time, end_time) =
+        booking_strings_in_guest_tz(&start_at, &end_at, stored_tz, guest_tz_parsed);
+
+    let details = crate::email::BookingDetails {
+        event_title,
+        date,
+        start_time,
+        end_time,
+        guest_name,
+        guest_email,
+        guest_timezone,
+        host_name,
+        host_email,
+        uid: uid.clone(),
+        notes,
+        location: location.filter(|l| !l.is_empty()),
+        host_timezone: stored_tz.name().to_string(),
+        ..Default::default()
+    };
+
+    let ics = crate::email::generate_ics(&details, "PUBLISH");
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/calendar; charset=UTF-8".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"booking.ics\"".to_string(),
+            ),
+        ],
+        ics,
+    )
+        .into_response()
+}
+
 async fn guest_cancel_form(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -18382,33 +20425,20 @@ async fn guest_cancel_form(
                     .await
                     .unwrap_or(None);
 
-            let (title, message) = match status_row {
-                Some((status,)) if status == "cancelled" => (
-                    "Already cancelled",
-                    "This booking has already been cancelled.",
-                ),
-                Some((status,)) if status == "declined" => (
-                    "Booking declined",
-                    "This booking has been declined by the host.",
-                ),
+            let (title_key, message_key) = match status_row {
+                Some((status,)) if status == "cancelled" => {
+                    ("bae-title-already-cancelled", "bae-body-already-cancelled")
+                }
+                Some((status,)) if status == "declined" => {
+                    ("bae-title-booking-declined", "bae-body-declined-by-host")
+                }
                 _ => (
-                    "Invalid link",
-                    "This cancellation link is invalid or has expired.",
+                    "bae-title-invalid-link",
+                    "bae-body-cancel-link-invalid-short",
                 ),
             };
 
-            let tmpl = match state.templates.get_template("booking_action_error.html") {
-                Ok(t) => t,
-                Err(e) => return internal_error_response("internal", &e),
-            };
-            let rendered = tmpl
-                .render(context! {
-                    title,
-                    message,
-                    lang => lang,
-                })
-                .unwrap_or_else(|e| internal_error_body("template render", &e));
-            return Html(rendered).into_response();
+            return render_booking_action_error_keys(&state, &headers, title_key, message_key);
         }
     };
 
@@ -18461,11 +20491,12 @@ async fn guest_cancel_booking(
         return resp;
     }
     let lang = crate::i18n::detect_from_headers(&headers);
-    let booking: Option<(String, String, String, String, String, String, String, String, String, String, String)> =
+    #[allow(clippy::type_complexity)]
+    let booking: Option<(String, String, String, String, String, String, String, String, String, String, String, Option<String>, String)> =
         sqlx::query_as(
             "SELECT b.id, b.uid, b.guest_name, b.guest_email, b.start_at, b.end_at,
                     COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = ?)), ''), et.title),
-                    u.name, COALESCE(u.booking_email, u.email), COALESCE(b.guest_timezone, 'UTC'), et.id
+                    u.name, COALESCE(u.booking_email, u.email), COALESCE(b.guest_timezone, 'UTC'), et.id, b.guest_phone, et.sms_phone_mode
              FROM bookings b
              JOIN event_types et ON et.id = b.event_type_id
              JOIN accounts a ON a.id = et.account_id
@@ -18490,21 +20521,17 @@ async fn guest_cancel_booking(
         host_email,
         guest_timezone,
         et_id,
+        guest_phone,
+        sms_phone_mode,
     ) = match booking {
         Some(b) => b,
         None => {
-            let tmpl = match state.templates.get_template("booking_action_error.html") {
-                Ok(t) => t,
-                Err(e) => return internal_error_response("internal", &e),
-            };
-            let rendered = tmpl
-                    .render(context! {
-                        title => "Invalid link",
-                        message => "This cancellation link is invalid, has expired, or the booking has already been cancelled.",
-                        lang => lang,
-                    })
-                    .unwrap_or_else(|e| internal_error_body("template render", &e));
-            return Html(rendered).into_response();
+            return render_booking_action_error_keys(
+                &state,
+                &headers,
+                "bae-title-invalid-link",
+                "bae-body-cancel-link-invalid",
+            );
         }
     };
 
@@ -18559,32 +20586,48 @@ async fn guest_cancel_booking(
 
     let reason = form.reason.filter(|r| !r.trim().is_empty());
 
+    // Built before the SMTP block so the SMS path can borrow the same strings.
+    let details = crate::email::CancellationDetails {
+        event_title: event_title.clone(),
+        date: date.clone(),
+        start_time: start_time.clone(),
+        end_time: end_time.clone(),
+        guest_name: guest_name.clone(),
+        guest_email: guest_email.clone(),
+        guest_timezone,
+        host_name: host_name.clone(),
+        host_email,
+        uid,
+        reason: reason.clone(),
+        cancelled_by_host: false,
+        // Guest is the one cancelling; their browser language now is the
+        // best signal we have (they chose this language to view the form).
+        guest_language: Some(lang.to_string()),
+        host_timezone: stored_tz.name().to_string(),
+        ..Default::default()
+    };
+
     // Send cancellation emails
     if let Ok(Some(smtp_config)) =
         crate::email::load_smtp_config(&state.pool, &state.secret_key).await
     {
-        let details = crate::email::CancellationDetails {
-            event_title: event_title.clone(),
-            date: date.clone(),
-            start_time: start_time.clone(),
-            end_time: end_time.clone(),
-            guest_name: guest_name.clone(),
-            guest_email: guest_email.clone(),
-            guest_timezone,
-            host_name: host_name.clone(),
-            host_email,
-            uid,
-            reason: reason.clone(),
-            cancelled_by_host: false,
-            // Guest is the one cancelling; their browser language now is the
-            // best signal we have (they chose this language to view the form).
-            guest_language: Some(lang.to_string()),
-            host_timezone: stored_tz.name().to_string(),
-            ..Default::default()
-        };
-
         let _ = crate::email::send_guest_cancellation(&smtp_config, &details).await;
         let _ = crate::email::send_host_cancellation(&smtp_config, &details).await;
+    }
+
+    // Cancellation SMS to the guest, independent of SMTP.
+    if let Some(ctx) = crate::sms::SmsContext::for_cancellation(
+        &details,
+        guest_phone.as_deref(),
+        crate::sms::collects_phone(&sms_phone_mode),
+    ) {
+        crate::sms::notify_guest(
+            &state.pool,
+            &state.secret_key,
+            crate::sms::SmsEvent::Cancelled,
+            ctx,
+        )
+        .await;
     }
 
     let tmpl = match state.templates.get_template("booking_cancelled_guest.html") {
@@ -18649,19 +20692,15 @@ async fn guest_reschedule_slots(
     .await
     .unwrap_or(None);
 
-    let (booking_id, _guest_name, start_at, end_at, et_id_raw, _uid) = match booking {
+    let (booking_id, _guest_name, start_at, end_at, et_id_raw, uid) = match booking {
         Some(b) => b,
         None => {
-            let tmpl = match state.templates.get_template("booking_action_error.html") {
-                Ok(t) => t,
-                Err(e) => return internal_error_response("internal", &e),
-            };
-            let rendered = tmpl.render(context! {
-                title => "Invalid link",
-                message => "This reschedule link is invalid, has expired, or the booking has already been processed.",
-                lang => lang,
-            }).unwrap_or_else(|e| internal_error_body("template render", &e));
-            return Html(rendered).into_response();
+            return render_booking_action_error_keys(
+                &state,
+                &headers,
+                "bae-title-invalid-link",
+                "bae-body-reschedule-link-invalid",
+            );
         }
     };
 
@@ -18693,7 +20732,9 @@ async fn guest_reschedule_slots(
         }
     }
 
-    // Fetch event type + host details
+    // Fetch event type + owner. The owner is only the fallback host here: which
+    // calendars actually gate this booking, and whose profile the guest sees,
+    // is resolved from the booking below (#166).
     let et_info: Option<(
         String,
         String,
@@ -18705,13 +20746,10 @@ async fn guest_reschedule_slots(
         Option<String>,
         String,
         String,
-        Option<String>,
-        Option<String>,
-        String,
     )> = sqlx::query_as(
         "SELECT et.id, et.slug, et.duration_min, et.buffer_before, et.buffer_after,
                     et.min_notice_min, et.location_type, et.location_value,
-                    u.id, u.name, u.title, u.avatar_path, et.default_calendar_view
+                    u.id, et.default_calendar_view
              FROM event_types et
              JOIN accounts a ON a.id = et.account_id
              JOIN users u ON u.id = a.user_id
@@ -18731,14 +20769,18 @@ async fn guest_reschedule_slots(
         min_notice,
         loc_type,
         loc_value,
-        host_user_id,
-        host_name,
-        host_title,
-        host_avatar_path,
+        owner_user_id,
         default_calendar_view,
     ) = match et_info {
         Some(e) => e,
-        None => return Html("Event type not found.".to_string()).into_response(),
+        None => {
+            return Html(crate::i18n::translate(
+                lang,
+                "error-event-type-not-found",
+                None,
+            ))
+            .into_response()
+        }
     };
 
     let et_title: String = sqlx::query_scalar(
@@ -18750,6 +20792,13 @@ async fn guest_reschedule_slots(
     .await
     .unwrap_or_default();
 
+    // The booking's host is not necessarily the event type owner: a team
+    // booking belongs to its assigned member, or to the whole eligible roster
+    // on a collective event type. Availability and the profile shown to the
+    // guest both have to follow the booking.
+    let hosts = reschedule_hosts(&state.pool, &uid, &owner_user_id).await;
+    let host = reschedule_host_profile(&state.pool, &hosts, &et_id).await;
+
     let old_date_label = format_date_label(&start_at, lang);
     let old_start_time = extract_time_24h(&start_at);
     let old_end_time = extract_time_24h(&end_at);
@@ -18760,11 +20809,17 @@ async fn guest_reschedule_slots(
         let guest_tz = parse_guest_tz(query.tz.as_deref());
         let new_date = match NaiveDate::parse_from_str(date, "%Y-%m-%d") {
             Ok(d) => d,
-            Err(_) => return Html("Invalid date.".to_string()).into_response(),
+            Err(_) => {
+                return Html(crate::i18n::translate(lang, "error-invalid-date", None))
+                    .into_response()
+            }
         };
         let new_time = match NaiveTime::parse_from_str(time, "%H:%M") {
             Ok(t) => t,
-            Err(_) => return Html("Invalid time.".to_string()).into_response(),
+            Err(_) => {
+                return Html(crate::i18n::translate(lang, "error-invalid-time", None))
+                    .into_response()
+            }
         };
         let new_end = new_date.and_time(new_time) + Duration::minutes(duration as i64);
         let new_date_label = crate::i18n::format_long_date(new_date, lang);
@@ -18789,7 +20844,7 @@ async fn guest_reschedule_slots(
                 new_date_label => new_date_label,
                 new_start_time => new_start_time_str,
                 new_end_time => new_end_time_str,
-                host_name => host_name,
+                host_name => host.name,
                 date => date,
                 time => time,
                 tz => guest_tz.name(),
@@ -18802,10 +20857,11 @@ async fn guest_reschedule_slots(
     }
 
     // Show slot picker with reschedule context
-    crate::commands::sync::sync_if_stale(&state.pool, &state.secret_key, &host_user_id).await;
+    sync_reschedule_hosts(&state, &hosts).await;
 
     let guest_tz = parse_guest_tz(query.tz.as_deref());
     let host_tz = get_host_tz(&state.pool, &et_id).await;
+    let booking_horizon = get_booking_horizon(&state.pool, &et_id).await;
     let guest_tz_name = guest_tz.name().to_string();
 
     let (year, month) = parse_month_param(query.month.as_deref(), guest_tz);
@@ -18819,23 +20875,22 @@ async fn guest_reschedule_slots(
         days_in_month,
         today_date,
         month_year,
-    ) = build_month_params(year, month, host_tz, guest_tz, lang);
+    ) = build_month_params(year, month, host_tz, guest_tz, lang, booking_horizon);
 
     let now_host = Utc::now().with_timezone(&host_tz).naive_local();
     let end_date = now_host.date() + Duration::days((start_offset + days_ahead) as i64);
     let window_end = end_date.and_hms_opt(23, 59, 59).unwrap_or(now_host);
-    let busy = BusySource::Individual(
-        fetch_busy_times_for_user_ex(
-            &state.pool,
-            &host_user_id,
-            now_host,
-            window_end,
-            host_tz,
-            Some(&et_id),
-            Some(&booking_id),
-        )
-        .await,
-    );
+    let busy = reschedule_busy_source(
+        &state.pool,
+        &hosts,
+        &et_id,
+        now_host,
+        window_end,
+        host_tz,
+        &booking_id,
+        &uid,
+    )
+    .await;
     let slot_days = compute_slots(
         &state.pool,
         &et_id,
@@ -18845,6 +20900,7 @@ async fn guest_reschedule_slots(
         min_notice,
         start_offset,
         days_ahead,
+        booking_horizon,
         host_tz,
         guest_tz,
         busy,
@@ -18869,6 +20925,26 @@ async fn guest_reschedule_slots(
 
     let reschedule_base = format!("/booking/reschedule/{}", token);
 
+    // Empty unless the booking belongs to a whole roster, in which case the
+    // sidebar renders the team card instead of a single host.
+    let team_members_ctx: Vec<minijinja::Value> = host
+        .team
+        .as_ref()
+        .map(|team| {
+            team.members
+                .iter()
+                .map(|(member_id, member_name, avatar_path)| {
+                    context! {
+                        id => member_id,
+                        name => member_name,
+                        has_avatar => avatar_path.is_some(),
+                        initials => compute_initials(member_name),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let (meeting_jitsi_label, meeting_webhook_label) = meeting_provider_labels(&state).await;
     let tmpl = match state.templates.get_template("slots.html") {
         Ok(t) => t,
@@ -18887,11 +20963,15 @@ async fn guest_reschedule_slots(
                 location_type => loc_type,
                 location_value => loc_value,
             },
-            host_name => host_name,
-            host_title => host_title.as_deref().unwrap_or(""),
-            host_user_id => host_user_id,
-            host_has_avatar => host_avatar_path.is_some(),
-            host_initials => compute_initials(&host_name),
+            host_name => host.name,
+            host_title => host.title.as_deref().unwrap_or(""),
+            host_user_id => host.user_id,
+            host_has_avatar => host.has_avatar,
+            host_initials => compute_initials(&host.name),
+            team_id => host.team.as_ref().map(|team| team.id.clone()),
+            team_has_avatar => host.has_avatar,
+            team_initials => compute_initials(&host.name),
+            team_members => team_members_ctx,
             days => days_ctx,
             available_dates => available_dates,
             month_label => month_label,
@@ -18932,7 +21012,12 @@ async fn guest_reschedule_booking(
     // Rate limit
     let client_ip = client_ip_for_rate_limit(&headers);
     if state.booking_limiter.check_limited(&client_ip).await {
-        return Html("Too many requests. Please try again later.".to_string()).into_response();
+        return Html(crate::i18n::translate(
+            lang,
+            "error-too-many-requests",
+            None,
+        ))
+        .into_response();
     }
 
     let booking: Option<(
@@ -18992,16 +21077,12 @@ async fn guest_reschedule_booking(
     ) = match booking {
         Some(b) => b,
         None => {
-            let tmpl = match state.templates.get_template("booking_action_error.html") {
-                Ok(t) => t,
-                Err(e) => return internal_error_response("internal", &e),
-            };
-            let rendered = tmpl.render(context! {
-                title => "Invalid link",
-                message => "This reschedule link is invalid, has expired, or the booking has already been processed.",
-                lang => lang,
-            }).unwrap_or_else(|e| internal_error_body("template render", &e));
-            return Html(rendered).into_response();
+            return render_booking_action_error_keys(
+                &state,
+                &headers,
+                "bae-title-invalid-link",
+                "bae-body-reschedule-link-invalid",
+            );
         }
     };
 
@@ -19035,14 +21116,18 @@ async fn guest_reschedule_booking(
 
     let date = match NaiveDate::parse_from_str(&form.date, "%Y-%m-%d") {
         Ok(d) => d,
-        Err(_) => return Html("Invalid date.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(lang, "error-invalid-date", None)).into_response()
+        }
     };
     if let Err(e) = validate_date_not_too_far(date) {
-        return Html(e).into_response();
+        return render_booking_action_error_keys(&state, &headers, "bae-title-invalid-booking", e);
     }
     let start_time = match NaiveTime::parse_from_str(&form.time, "%H:%M") {
         Ok(t) => t,
-        Err(_) => return Html("Invalid time.".to_string()).into_response(),
+        Err(_) => {
+            return Html(crate::i18n::translate(lang, "error-invalid-time", None)).into_response()
+        }
     };
 
     let guest_tz = parse_guest_tz(form.tz.as_deref());
@@ -19059,22 +21144,43 @@ async fn guest_reschedule_booking(
 
     let now = Local::now().naive_local();
     if slot_start < now + Duration::minutes(min_notice as i64) {
-        return Html("This slot is no longer available (too soon).".to_string()).into_response();
+        return Html(crate::i18n::translate(lang, "error-slot-too-soon", None)).into_response();
     }
 
-    // Check conflicts excluding this booking
-    let busy = fetch_busy_times_for_user_ex(
+    // Rolling booking horizon. The slot list already hides anything past it,
+    // but that is advisory: a crafted POST has to be rejected here too.
+    let horizon_end = horizon_last_date(
+        Utc::now().with_timezone(&host_tz).naive_local(),
+        get_booking_horizon(&state.pool, &et_id).await,
+    );
+    if horizon_end.is_some_and(|last| slot_start.date() > last) {
+        return Html(crate::i18n::translate(
+            lang,
+            "error-slot-beyond-horizon",
+            None,
+        ))
+        .into_response();
+    }
+
+    // Check conflicts excluding this booking, against the calendars the
+    // booking's host(s) actually own — the assigned member for round-robin,
+    // every eligible member for collective, the owner for personal event types.
+    // Resolving through the event type owner let a guest move a team booking
+    // onto a slot the assigned member was already busy for (#166).
+    let hosts = reschedule_hosts(&state.pool, &uid, &host_user_id).await;
+    let busy = reschedule_busy_source(
         &state.pool,
-        &host_user_id,
+        &hosts,
+        &et_id,
         slot_start,
         slot_end,
         host_tz,
-        Some(&et_id),
-        Some(&booking_id),
+        &booking_id,
+        &uid,
     )
     .await;
-    if has_conflict(&busy, slot_start, slot_end) {
-        return Html("This slot is no longer available.".to_string()).into_response();
+    if !busy_source_is_free(&busy, slot_start, slot_end) {
+        return Html(crate::i18n::translate(lang, "error-slot-unavailable", None)).into_response();
     }
 
     // Re-check required resources for the new slot (excluding this booking's
@@ -19104,7 +21210,8 @@ async fn guest_reschedule_booking(
     .await
     {
         crate::resources::ResourceCheck::Busy => {
-            return Html("This slot is no longer available.".to_string()).into_response();
+            return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                .into_response();
         }
         crate::resources::ResourceCheck::Free { assigned } => assigned,
         crate::resources::ResourceCheck::NoResources => None,
@@ -19178,7 +21285,8 @@ async fn guest_reschedule_booking(
         // idx_bookings_no_overlap can reject the new time; do not proceed to
         // emails and pushes advertising a time the DB refused.
         if e.to_string().contains("UNIQUE constraint failed") {
-            return Html("This slot is no longer available.".to_string()).into_response();
+            return Html(crate::i18n::translate(lang, "error-slot-unavailable", None))
+                .into_response();
         }
         return internal_error_response("database query", &e);
     }
@@ -19194,12 +21302,28 @@ async fn guest_reschedule_booking(
         tracing::info!(booking_id = %booking_id, old_start = %old_start_at, new_start = %new_start_at, "booking rescheduled by guest (auto-confirmed)");
     }
 
-    let host_email: String =
-        sqlx::query_scalar("SELECT COALESCE(booking_email, email) FROM users WHERE id = ?")
-            .bind(&host_user_id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap_or_default();
+    // Resolve the host side from the booking, not from the event type owner:
+    // the ICS pushed below has to carry the same ORGANIZER the event was
+    // created with, or Google CalDAV rejects the PUT with 403 Forbidden and the
+    // reschedule never reaches the calendar. See `booking_host_identity`.
+    let (host_name, host_email) = match booking_host_identity(&state.pool, &uid).await {
+        Some(identity) => identity,
+        None => {
+            tracing::warn!(
+                uid = %uid,
+                user_id = %host_user_id,
+                "could not resolve the booking's host identity; falling back to the event type owner"
+            );
+            (
+                host_name,
+                sqlx::query_scalar("SELECT COALESCE(booking_email, email) FROM users WHERE id = ?")
+                    .bind(&host_user_id)
+                    .fetch_one(&state.pool)
+                    .await
+                    .unwrap_or_default(),
+            )
+        }
+    };
 
     // old_start_at/old_end_at are stored in the event-type tz. Convert into the
     // guest's tz so `RescheduleDetails` carries guest-local wall-clock for
@@ -19207,6 +21331,10 @@ async fn guest_reschedule_booking(
     // lets `host_time_display` correctly recover the host wall-clock.
     let (old_date, old_start_time, old_end_time) =
         booking_strings_in_guest_tz(&old_start_at, &old_end_at, host_tz, guest_tz);
+
+    // Both branches below hand `new_guest_timezone` to the email details, so
+    // keep a copy for the SMS that follows them.
+    let sms_timezone = new_guest_timezone.clone();
 
     if needs_approval {
         // Guest-initiated reschedule on requires_confirmation event → pending.
@@ -19382,6 +21510,42 @@ async fn guest_reschedule_booking(
         }
     }
 
+    // Reschedule SMS to the guest. A reschedule that needs approval stays
+    // silent here, like its email: the guest is told when the host approves.
+    if !needs_approval {
+        let sms_target: Option<(Option<String>, String)> = sqlx::query_as(
+            "SELECT b.guest_phone, et.sms_phone_mode FROM bookings b
+             JOIN event_types et ON et.id = b.event_type_id WHERE b.id = ?",
+        )
+        .bind(&booking_id)
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap_or(None);
+
+        if let Some((phone, phone_mode)) = sms_target {
+            if let Some(phone) = phone
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| crate::sms::collects_phone(&phone_mode) && !p.is_empty())
+            {
+                crate::sms::notify_guest(
+                    &state.pool,
+                    &state.secret_key,
+                    crate::sms::SmsEvent::Rescheduled,
+                    crate::sms::SmsContext {
+                        phone,
+                        event_title: &et_title,
+                        date: &form.date,
+                        start_time: &form.time,
+                        timezone: &sms_timezone,
+                        lang: Some(lang),
+                    },
+                )
+                .await;
+            }
+        }
+    }
+
     let date_label = crate::i18n::format_long_date(date, lang);
     let (cancel_notice_min, reschedule_notice_min) =
         fetch_event_type_notice_minutes(&state.pool, &et_id).await;
@@ -19400,6 +21564,7 @@ async fn guest_reschedule_booking(
             guest_email => guest_email,
             pending => needs_approval,
             rescheduled => true,
+            ics_url => format!("/booking/ics/{}", new_cancel_token),
             cancel_notice_min => cancel_notice_min,
             reschedule_notice_min => reschedule_notice_min,
             company_link => state.company_link.read().await.clone(),
@@ -19450,6 +21615,7 @@ async fn host_reschedule_slots(
     let rendered = tmpl
         .render(context! {
             sidebar => sidebar_context(&auth_user, "bookings"),
+            lang => auth_user.lang,
             booking_id => bid,
             event_title => event_title,
             guest_name => guest_name,
@@ -19589,6 +21755,106 @@ async fn host_reschedule_booking(
 
 // --- CalDAV write-back ---
 
+/// The `(name, email)` the booking's calendar event was created with: the
+/// assigned member for round-robin, every eligible member joined (first one's
+/// address) for a collective team event type, otherwise the event type owner.
+///
+/// This mirrors how the booking flow fills `BookingDetails::host_name` /
+/// `host_email`, and that symmetry is load-bearing: the ICS is written as
+/// `ORGANIZER;CN={host_name}:mailto:{host_email}`, and Google CalDAV answers
+/// `403 Forbidden` to a PUT that changes an existing event's organizer. The
+/// reschedule handlers used to resolve the host through `accounts.user_id`,
+/// so a team booking created with the assigned member as organizer was
+/// re-pushed with the *owner* as organizer — Google refused the PUT, the error
+/// was only logged, and the guest was still told the booking had moved.
+///
+/// Returns `None` only when the booking or its host row is gone, so callers
+/// can keep whatever they resolved themselves.
+async fn booking_host_identity(pool: &SqlitePool, booking_uid: &str) -> Option<(String, String)> {
+    // accounts.user_id is nullable (ON DELETE SET NULL, and team event types
+    // hang off a placeholder account), hence Option.
+    let (assigned, team_id, mode, et_id, owner_id): (
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT b.assigned_user_id, et.team_id, et.scheduling_mode, et.id, a.user_id
+         FROM bookings b
+         JOIN event_types et ON et.id = b.event_type_id
+         JOIN accounts a ON a.id = et.account_id
+         WHERE b.uid = ?",
+    )
+    .bind(booking_uid)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()?;
+
+    // Collective bookings stay unassigned and carry the whole roster. Same
+    // eligibility and `ORDER BY u.name` as the booking flow, or the organizer
+    // drifts again the moment a member is added.
+    if assigned.is_none() && mode == "collective" {
+        if let Some(team_id) = &team_id {
+            let members: Vec<(String, String)> = sqlx::query_as(
+                "SELECT u.name, COALESCE(u.booking_email, u.email) FROM users u
+                 JOIN team_members tm ON tm.user_id = u.id
+                 LEFT JOIN event_type_member_weights etw
+                   ON etw.user_id = u.id AND etw.event_type_id = ?
+                 WHERE tm.team_id = ? AND u.enabled = 1 AND COALESCE(etw.weight, 1) > 0
+                 ORDER BY u.name",
+            )
+            .bind(&et_id)
+            .bind(team_id)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+            if let Some((_, first_email)) = members.first() {
+                let joined = members
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" & ");
+                return Some((joined, first_email.clone()));
+            }
+        }
+    }
+
+    let host_id = assigned.or(owner_id)?;
+    sqlx::query_as("SELECT name, COALESCE(booking_email, email) FROM users WHERE id = ?")
+        .bind(&host_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Eligible members of the collective team booking identified by `booking_uid`.
+/// Unlike [`booking_write_targets`], this deliberately preserves an empty
+/// roster so availability callers can reject a slot when nobody can host it.
+async fn eligible_collective_booking_members(
+    pool: &SqlitePool,
+    booking_uid: &str,
+    team_id: &str,
+) -> Vec<String> {
+    let members: Vec<(String,)> = sqlx::query_as(
+        "SELECT u.id FROM users u
+         JOIN team_members tm ON tm.user_id = u.id
+         LEFT JOIN event_type_member_weights etw
+           ON etw.user_id = u.id
+          AND etw.event_type_id = (SELECT event_type_id FROM bookings WHERE uid = ?)
+         WHERE tm.team_id = ? AND u.enabled = 1
+           AND COALESCE(etw.weight, 1) > 0",
+    )
+    .bind(booking_uid)
+    .bind(team_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    members.into_iter().map(|(id,)| id).collect()
+}
+
 /// Users whose calendars this booking's write-back targets (#147): the
 /// assigned team member when set, every eligible team member for a
 /// collective team event type, otherwise the caller's fallback user
@@ -19614,27 +21880,222 @@ async fn booking_write_targets(
         Some((None, Some(team_id), mode)) if mode == "collective" => {
             // Same eligibility as the slot grid: enabled members with a
             // non-zero per-event-type weight.
-            let members: Vec<(String,)> = sqlx::query_as(
-                "SELECT u.id FROM users u
-                 JOIN team_members tm ON tm.user_id = u.id
-                 LEFT JOIN event_type_member_weights etw
-                   ON etw.user_id = u.id
-                  AND etw.event_type_id = (SELECT event_type_id FROM bookings WHERE uid = ?)
-                 WHERE tm.team_id = ? AND u.enabled = 1
-                   AND COALESCE(etw.weight, 1) > 0",
-            )
-            .bind(booking_uid)
-            .bind(&team_id)
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default();
+            let members = eligible_collective_booking_members(pool, booking_uid, &team_id).await;
             if members.is_empty() {
                 vec![fallback_user_id.to_string()]
             } else {
-                members.into_iter().map(|(id,)| id).collect()
+                members
             }
         }
         _ => vec![fallback_user_id.to_string()],
+    }
+}
+
+/// Who a reschedule has to be free for (#166). The guest reschedule flow used
+/// to resolve the host through `accounts.user_id` — the event type owner — and
+/// check availability against them, so on a round-robin team event type a guest
+/// could move a booking onto a slot the assigned member was already busy for,
+/// and was shown a slot grid built from the wrong person's calendar.
+///
+/// The member list comes from [`booking_write_targets`], which already encodes
+/// the resolution order: the assigned member, every eligible member for a
+/// collective event type, the owner otherwise.
+struct RescheduleHosts {
+    /// Users whose calendars gate the new slot. Personal and round-robin
+    /// bookings fall back to the event type owner; a collective booking keeps
+    /// an empty roster so no slot can be offered without an eligible host.
+    user_ids: Vec<String>,
+    /// The team the event type belongs to, `None` for personal event types.
+    team_id: Option<String>,
+    /// Unassigned collective booking: it belongs to the whole roster, so every
+    /// member must be free and the page shows the team instead of one person.
+    collective: bool,
+}
+
+async fn reschedule_hosts(
+    pool: &SqlitePool,
+    booking_uid: &str,
+    owner_user_id: &str,
+) -> RescheduleHosts {
+    let row: Option<(Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT b.assigned_user_id, et.team_id, et.scheduling_mode
+         FROM bookings b JOIN event_types et ON et.id = b.event_type_id
+         WHERE b.uid = ?",
+    )
+    .bind(booking_uid)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None);
+    // No row means the caller's own lookup raced a delete; treat it as a
+    // personal booking on the owner, which is what happened before #166.
+    let (assigned, team_id, mode) = row.unwrap_or_default();
+    // An assigned booking stays that member's even if the event type has since
+    // been switched to collective.
+    let collective = assigned.is_none() && team_id.is_some() && mode == "collective";
+    let user_ids = if collective {
+        // Do not inherit booking_write_targets' CalDAV fallback here. An empty
+        // collective roster must produce BusySource::Team(empty), which makes
+        // every slot unavailable rather than treating the owner as the host.
+        eligible_collective_booking_members(
+            pool,
+            booking_uid,
+            team_id.as_deref().unwrap_or_default(),
+        )
+        .await
+    } else {
+        booking_write_targets(pool, booking_uid, owner_user_id).await
+    };
+    RescheduleHosts {
+        user_ids,
+        collective,
+        team_id,
+    }
+}
+
+/// Refresh the calendars of every user a reschedule depends on. `sync_if_stale`
+/// holds a per-source mutex and re-checks staleness inside it, so even with
+/// this fan-out at most one CalDAV fetch per source is in flight.
+async fn sync_reschedule_hosts(state: &Arc<AppState>, hosts: &RescheduleHosts) {
+    let mut sync_tasks = tokio::task::JoinSet::new();
+    for user_id in &hosts.user_ids {
+        let pool = state.pool.clone();
+        let key = state.secret_key;
+        let user_id = user_id.clone();
+        sync_tasks.spawn(async move {
+            crate::commands::sync::sync_if_stale(&pool, &key, &user_id).await;
+        });
+    }
+    while sync_tasks.join_next().await.is_some() {}
+}
+
+/// Busy times for every user a reschedule has to be free for, with the booking
+/// flow's semantics: team hosts go through [`BusySource::Team`], so a
+/// collective booking needs the whole roster free and a round-robin booking —
+/// which resolves to exactly one member — needs that member free. Personal
+/// event types keep the plain single-user path.
+async fn reschedule_busy_source(
+    pool: &SqlitePool,
+    hosts: &RescheduleHosts,
+    et_id: &str,
+    window_start: NaiveDateTime,
+    window_end: NaiveDateTime,
+    host_tz: Tz,
+    exclude_booking_id: &str,
+    exclude_booking_uid: &str,
+) -> BusySource {
+    if hosts.team_id.is_none() {
+        let owner = hosts.user_ids.first().map(String::as_str).unwrap_or("");
+        return BusySource::Individual(
+            fetch_busy_times_for_user_ex(
+                pool,
+                owner,
+                window_start,
+                window_end,
+                host_tz,
+                Some(et_id),
+                Some(exclude_booking_id),
+                Some(exclude_booking_uid),
+            )
+            .await,
+        );
+    }
+    let mut member_busy = HashMap::new();
+    for user_id in &hosts.user_ids {
+        let mut busy = fetch_busy_times_for_user_ex(
+            pool,
+            user_id,
+            window_start,
+            window_end,
+            host_tz,
+            Some(et_id),
+            Some(exclude_booking_id),
+            Some(exclude_booking_uid),
+        )
+        .await;
+        // Same personal-working-hours constraint the team slot grid applies.
+        // Members without explicit hours come back unconstrained, so this never
+        // plants a surprise 9-17 default.
+        busy.extend(user_avail_as_busy(pool, user_id, window_start, window_end, host_tz).await);
+        member_busy.insert(user_id.clone(), busy);
+    }
+    BusySource::Team(member_busy)
+}
+
+/// The host profile the reschedule page shows: the person the booking is with
+/// (the assigned member, or the owner of a personal event type), or the team
+/// for a collective booking that belongs to the whole roster.
+struct RescheduleHostProfile {
+    /// Sidebar heading — the host's name, or the team's when `team` is set.
+    name: String,
+    title: Option<String>,
+    /// The single host to render an avatar for; `None` when `team` is set.
+    user_id: Option<String>,
+    has_avatar: bool,
+    team: Option<RescheduleTeamProfile>,
+}
+
+struct RescheduleTeamProfile {
+    id: String,
+    /// (user id, name, avatar path) for the eligible roster.
+    members: Vec<(String, String, Option<String>)>,
+}
+
+async fn reschedule_host_profile(
+    pool: &SqlitePool,
+    hosts: &RescheduleHosts,
+    et_id: &str,
+) -> RescheduleHostProfile {
+    if hosts.collective {
+        if let Some(team_id) = &hosts.team_id {
+            let team: Option<(String, Option<String>)> =
+                sqlx::query_as("SELECT name, avatar_path FROM teams WHERE id = ?")
+                    .bind(team_id)
+                    .fetch_optional(pool)
+                    .await
+                    .unwrap_or(None);
+            if let Some((team_name, team_avatar)) = team {
+                // Same eligibility as the availability check above, so the
+                // roster shown is the one the slot grid was computed from.
+                let members: Vec<(String, String, Option<String>)> = sqlx::query_as(
+                    "SELECT u.id, u.name, u.avatar_path FROM users u
+                     JOIN team_members tm ON tm.user_id = u.id
+                     LEFT JOIN event_type_member_weights etw
+                       ON etw.user_id = u.id AND etw.event_type_id = ?
+                     WHERE tm.team_id = ? AND u.enabled = 1 AND COALESCE(etw.weight, 1) > 0
+                     ORDER BY u.name",
+                )
+                .bind(et_id)
+                .bind(team_id)
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default();
+                return RescheduleHostProfile {
+                    name: team_name,
+                    title: None,
+                    user_id: None,
+                    has_avatar: team_avatar.is_some(),
+                    team: Some(RescheduleTeamProfile {
+                        id: team_id.clone(),
+                        members,
+                    }),
+                };
+            }
+        }
+    }
+    let host_id = hosts.user_ids.first().map(String::as_str).unwrap_or("");
+    let row: Option<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT name, title, avatar_path FROM users WHERE id = ?")
+            .bind(host_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
+    let (name, title, avatar_path) = row.unwrap_or_default();
+    RescheduleHostProfile {
+        name,
+        title,
+        user_id: Some(host_id.to_string()),
+        has_avatar: avatar_path.is_some(),
+        team: None,
     }
 }
 
@@ -20495,11 +22956,11 @@ async fn claim_booking_form(
     let token = match params.get("token") {
         Some(t) => t,
         None => {
-            return render_booking_action_error(
+            return render_booking_action_error_keys(
                 &state,
                 &headers,
-                "Invalid link",
-                "No claim token provided.",
+                "bae-title-invalid-link",
+                "bae-body-no-claim-token",
             );
         }
     };
@@ -20543,11 +23004,11 @@ async fn claim_booking_form(
             .into_response();
         }
 
-        return render_booking_action_error(
+        return render_booking_action_error_keys(
             &state,
             &headers,
-            "Invalid or expired link",
-            "This claim link is no longer valid.",
+            "bae-title-invalid-or-expired",
+            "bae-body-claim-invalid",
         );
     }
 
@@ -20567,11 +23028,11 @@ async fn claim_booking_form(
     let (event_title, guest_name, guest_email, start_at, end_at, assigned_to) = match booking {
         Some(b) => b,
         None => {
-            return render_booking_action_error(
+            return render_booking_action_error_keys(
                 &state,
                 &headers,
-                "Booking not found",
-                "This booking no longer exists.",
+                "bae-title-booking-not-found",
+                "bae-body-booking-gone",
             )
         }
     };
@@ -20660,11 +23121,11 @@ async fn claim_booking(
                 .into_response();
             }
 
-            return render_booking_action_error(
+            return render_booking_action_error_keys(
                 &state,
                 &headers,
-                "Invalid or expired link",
-                "This claim link is no longer valid.",
+                "bae-title-invalid-or-expired",
+                "bae-body-claim-invalid",
             )
             .into_response();
         }
@@ -20770,11 +23231,11 @@ async fn claim_booking(
     ) = match booking {
         Some(b) => b,
         None => {
-            return render_booking_action_error(
+            return render_booking_action_error_keys(
                 &state,
                 &headers,
-                "Booking not found",
-                "This booking no longer exists.",
+                "bae-title-booking-not-found",
+                "bae-body-booking-gone",
             )
             .into_response()
         }
@@ -20902,16 +23363,47 @@ async fn claim_booking(
     .into_response()
 }
 
+/// Same as [`render_booking_action_error`], but takes Fluent message ids.
+///
+/// Almost every caller has a fixed pair of ids rather than a sentence. The
+/// string-taking form stays for `resolve_guest_phone`, which picks its own
+/// wording and hands back a pair that is already translated.
+fn render_booking_action_error_keys(
+    state: &AppState,
+    headers: &HeaderMap,
+    title_key: &str,
+    message_key: &str,
+) -> axum::response::Response {
+    let lang = crate::i18n::detect_from_headers(headers);
+    render_booking_action_error(
+        state,
+        headers,
+        &crate::i18n::translate(lang, title_key, None),
+        &crate::i18n::translate(lang, message_key, None),
+    )
+}
+
 fn render_booking_action_error(
     state: &AppState,
     headers: &HeaderMap,
     title: &str,
     message: &str,
 ) -> axum::response::Response {
+    render_booking_action_error_html(state, headers, title, message).into_response()
+}
+
+/// Same page as `render_booking_action_error`, for handlers whose signature is
+/// `Html<String>` rather than `Response`.
+fn render_booking_action_error_html(
+    state: &AppState,
+    headers: &HeaderMap,
+    title: &str,
+    message: &str,
+) -> Html<String> {
     let lang = crate::i18n::detect_from_headers(headers);
     let tmpl = match state.templates.get_template("booking_action_error.html") {
         Ok(t) => t,
-        Err(e) => return internal_error_response("internal", &e),
+        Err(e) => return internal_error_html("internal", &e),
     };
     Html(
         tmpl.render(context! {
@@ -20921,7 +23413,6 @@ fn render_booking_action_error(
         })
         .unwrap_or_else(|e| internal_error_body("template render", &e)),
     )
-    .into_response()
 }
 
 #[cfg(test)]
@@ -21651,6 +24142,7 @@ mod tests {
             0,  // no min notice
             1,  // start from tomorrow
             14, // 14 days ahead
+            None,
             Tz::UTC,
             Tz::UTC,
             busy,
@@ -21700,6 +24192,7 @@ mod tests {
             0,
             days_to_monday,
             1, // just 1 day
+            None,
             Tz::UTC,
             Tz::UTC,
             busy,
@@ -21746,6 +24239,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             busy,
@@ -21814,6 +24308,7 @@ mod tests {
             0,
             days_to_monday,
             5,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -21889,6 +24384,7 @@ mod tests {
             0,
             days_to_monday,
             5,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -21955,6 +24451,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -22028,6 +24525,7 @@ mod tests {
             0,
             days_to_monday,
             5,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -22195,6 +24693,92 @@ mod tests {
         );
     }
 
+    /// The reschedule/approve ICS must carry the organizer the booking flow
+    /// wrote, otherwise Google CalDAV 403s the PUT and the change silently
+    /// never reaches the calendar.
+    #[tokio::test]
+    async fn booking_host_identity_follows_the_booking_not_the_owner() {
+        let pool = setup_test_db().await;
+        let alice = insert_role_user(&pool, "alice@organizer.test", "user").await;
+        let bob = insert_role_user(&pool, "bob@organizer.test", "user").await;
+        let (_team, et_id) = insert_team_with_et(
+            &pool,
+            "organizer",
+            "organizer-et",
+            &[(&alice, "member"), (&bob, "member")],
+        )
+        .await;
+        let start = NaiveDate::from_ymd_opt(2026, 3, 17)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+
+        // Assigned booking: the assigned member, never the event type owner.
+        insert_booking(&pool, &et_id, Some(&bob), start, "confirmed").await;
+        let uid: String =
+            sqlx::query_scalar("SELECT uid FROM bookings WHERE event_type_id = ? LIMIT 1")
+                .bind(&et_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            booking_host_identity(&pool, &uid).await,
+            Some((
+                "bob@organizer.test".to_string(),
+                "bob@organizer.test".to_string()
+            )),
+            "assigned booking must keep the assigned member as organizer"
+        );
+
+        // Collective + unassigned: whole roster joined, first member's address,
+        // matching how the booking flow builds it.
+        sqlx::query("UPDATE event_types SET scheduling_mode = 'collective' WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let later = start + Duration::hours(2);
+        insert_booking(&pool, &et_id, None, later, "confirmed").await;
+        let uid2: String = sqlx::query_scalar(
+            "SELECT uid FROM bookings WHERE event_type_id = ? AND assigned_user_id IS NULL",
+        )
+        .bind(&et_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            booking_host_identity(&pool, &uid2).await,
+            Some((
+                "alice@organizer.test & bob@organizer.test".to_string(),
+                "alice@organizer.test".to_string()
+            )),
+            "collective booking must carry the roster and the first member's address"
+        );
+
+        // Personal event type: the owner.
+        let (owner, _, personal_et) = seed_test_data(&pool).await;
+        insert_booking(&pool, &personal_et, None, start, "confirmed").await;
+        let uid3: String =
+            sqlx::query_scalar("SELECT uid FROM bookings WHERE event_type_id = ? LIMIT 1")
+                .bind(&personal_et)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let owner_email: String =
+            sqlx::query_scalar("SELECT COALESCE(booking_email, email) FROM users WHERE id = ?")
+                .bind(&owner)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            booking_host_identity(&pool, &uid3)
+                .await
+                .map(|(_, email)| email),
+            Some(owner_email),
+            "personal booking falls back to the event type owner"
+        );
+    }
+
     #[tokio::test]
     async fn booking_write_targets_resolves_assigned_collective_and_fallback() {
         let pool = setup_test_db().await;
@@ -22259,6 +24843,368 @@ mod tests {
         assert_eq!(
             booking_write_targets(&pool, &uid3, &owner).await,
             vec![owner]
+        );
+    }
+
+    /// Reschedule availability must be checked against the booking's real
+    /// host(s), not the event type owner (#166).
+    #[tokio::test]
+    async fn reschedule_hosts_follows_the_booking_not_the_owner() {
+        let pool = setup_test_db().await;
+        let alice = insert_role_user(&pool, "alice@r166.test", "user").await;
+        let bob = insert_role_user(&pool, "bob@r166.test", "user").await;
+        let (team, et_id) = insert_team_with_et(
+            &pool,
+            "r166",
+            "r166-et",
+            &[(&alice, "member"), (&bob, "member")],
+        )
+        .await;
+        let start = NaiveDate::from_ymd_opt(2026, 3, 17)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+
+        // Round-robin, assigned: only the assigned member's calendar counts.
+        insert_booking(&pool, &et_id, Some(&bob), start, "confirmed").await;
+        let uid: String =
+            sqlx::query_scalar("SELECT uid FROM bookings WHERE event_type_id = ? LIMIT 1")
+                .bind(&et_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let hosts = reschedule_hosts(&pool, &uid, "owner-id").await;
+        assert_eq!(hosts.user_ids, vec![bob.clone()]);
+        assert_eq!(hosts.team_id.as_deref(), Some(team.as_str()));
+        assert!(
+            !hosts.collective,
+            "an assigned booking is one member's, not the roster's"
+        );
+
+        // Collective + unassigned: every eligible member must be free.
+        sqlx::query("UPDATE event_types SET scheduling_mode = 'collective' WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let later = start + Duration::hours(2);
+        insert_booking(&pool, &et_id, None, later, "confirmed").await;
+        let uid2: String = sqlx::query_scalar(
+            "SELECT uid FROM bookings WHERE event_type_id = ? AND assigned_user_id IS NULL",
+        )
+        .bind(&et_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let collective_hosts = reschedule_hosts(&pool, &uid2, "owner-id").await;
+        let mut members = collective_hosts.user_ids.clone();
+        members.sort();
+        let mut expected = vec![alice.clone(), bob.clone()];
+        expected.sort();
+        assert_eq!(members, expected, "collective needs the whole roster free");
+        assert!(collective_hosts.collective);
+
+        // Personal event type: the owner, and no team semantics.
+        let (owner, _, personal_et) = seed_test_data(&pool).await;
+        insert_booking(&pool, &personal_et, None, start, "confirmed").await;
+        let uid3: String =
+            sqlx::query_scalar("SELECT uid FROM bookings WHERE event_type_id = ? LIMIT 1")
+                .bind(&personal_et)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let personal_hosts = reschedule_hosts(&pool, &uid3, &owner).await;
+        assert_eq!(personal_hosts.user_ids, vec![owner]);
+        assert_eq!(personal_hosts.team_id, None);
+        assert!(!personal_hosts.collective);
+    }
+
+    /// A collective booking cannot be rescheduled when its event type no
+    /// longer has an eligible member. The CalDAV write path falls back to the
+    /// event type owner for legacy events, but availability must not inherit
+    /// that fallback and invent a host outside the eligible roster.
+    #[tokio::test]
+    async fn reschedule_collective_without_eligible_members_has_no_available_slot() {
+        let pool = setup_test_db().await;
+        let alice = insert_role_user(&pool, "alice@empty166.test", "user").await;
+        let bob = insert_role_user(&pool, "bob@empty166.test", "user").await;
+        let (_team, et_id) = insert_team_with_et(
+            &pool,
+            "empty166",
+            "empty166-et",
+            &[(&alice, "member"), (&bob, "member")],
+        )
+        .await;
+        sqlx::query("UPDATE event_types SET scheduling_mode = 'collective' WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for member in [&alice, &bob] {
+            sqlx::query(
+                "INSERT INTO event_type_member_weights (event_type_id, user_id, weight) \
+                 VALUES (?, ?, 0)",
+            )
+            .bind(&et_id)
+            .bind(member)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let start = NaiveDate::from_ymd_opt(2026, 3, 17)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        insert_booking(&pool, &et_id, None, start, "confirmed").await;
+        let uid: String =
+            sqlx::query_scalar("SELECT uid FROM bookings WHERE event_type_id = ? LIMIT 1")
+                .bind(&et_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let owner_fallback = "owner-fallback";
+        assert_eq!(
+            booking_write_targets(&pool, &uid, owner_fallback).await,
+            vec![owner_fallback.to_string()],
+            "CalDAV write-back keeps its legacy owner fallback"
+        );
+
+        let hosts = reschedule_hosts(&pool, &uid, owner_fallback).await;
+        assert!(hosts.collective);
+        assert!(
+            hosts.user_ids.is_empty(),
+            "availability must preserve the empty eligible roster"
+        );
+
+        let end = start + Duration::minutes(30);
+        let busy = reschedule_busy_source(
+            &pool,
+            &hosts,
+            &et_id,
+            start,
+            end,
+            chrono_tz::Tz::UTC,
+            "",
+            "",
+        )
+        .await;
+        assert!(
+            !busy_source_is_free(&busy, start, end),
+            "an empty collective roster must make every slot unavailable"
+        );
+    }
+
+    /// A round-robin booking with no assigned member is a data anomaly — the
+    /// booking flow refuses the slot when `pick_group_member` finds nobody — but
+    /// pre-assignment rows exist. It must stay gated on the event type owner,
+    /// the fallback `booking_write_targets` has always applied. Resolving it to
+    /// "any member free" instead would let a guest reschedule onto a slot with
+    /// no host who is actually free.
+    #[tokio::test]
+    async fn reschedule_hosts_unassigned_round_robin_falls_back_to_the_owner() {
+        let pool = setup_test_db().await;
+        let (owner, _, _) = seed_test_data(&pool).await;
+        let bob = insert_role_user(&pool, "bob@rrnull.test", "user").await;
+        let (_team, et_id) = insert_team_with_et(
+            &pool,
+            "rrnull",
+            "rrnull-et",
+            &[(&owner, "member"), (&bob, "member")],
+        )
+        .await;
+        let mode: String =
+            sqlx::query_scalar("SELECT scheduling_mode FROM event_types WHERE id = ?")
+                .bind(&et_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(mode, "round_robin", "the fixture must not be collective");
+
+        let start = NaiveDate::from_ymd_opt(2026, 3, 17)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        insert_booking(&pool, &et_id, None, start, "confirmed").await;
+        let uid: String =
+            sqlx::query_scalar("SELECT uid FROM bookings WHERE event_type_id = ? LIMIT 1")
+                .bind(&et_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let hosts = reschedule_hosts(&pool, &uid, &owner).await;
+        assert_eq!(
+            hosts.user_ids,
+            vec![owner.clone()],
+            "no assigned member and not collective: the owner is the fallback host"
+        );
+        assert!(!hosts.collective);
+
+        // One host, so Team's "all must be free" is "the owner must be free" —
+        // the same gate as before #166, not a loosened any-member check.
+        let busy = reschedule_busy_source(
+            &pool,
+            &hosts,
+            &et_id,
+            start,
+            start + Duration::minutes(30),
+            chrono_tz::Tz::UTC,
+            "",
+            "",
+        )
+        .await;
+        match &busy {
+            BusySource::Team(member_busy) => {
+                assert_eq!(member_busy.len(), 1);
+                assert!(member_busy.contains_key(&owner));
+            }
+            _ => panic!("a team event type must go through BusySource::Team"),
+        }
+    }
+
+    /// The busy source a reschedule is checked against must see the assigned
+    /// member's bookings and ignore the owner's availability (#166).
+    #[tokio::test]
+    async fn reschedule_busy_source_uses_the_assigned_member_calendar() {
+        let pool = setup_test_db().await;
+        let (owner, _, _) = seed_test_data(&pool).await;
+        let bob = insert_role_user(&pool, "bob@busy166.test", "user").await;
+        let (_team, et_id) = insert_team_with_et(
+            &pool,
+            "busy166",
+            "busy166-et",
+            &[(&owner, "member"), (&bob, "member")],
+        )
+        .await;
+
+        let taken = NaiveDate::from_ymd_opt(2026, 3, 17)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let taken_end = taken + Duration::minutes(30);
+        // Bob is already booked at 10:00, the owner is free all day.
+        insert_booking(&pool, &et_id, Some(&bob), taken, "confirmed").await;
+        // The booking being rescheduled, assigned to Bob, sits elsewhere.
+        insert_booking(
+            &pool,
+            &et_id,
+            Some(&bob),
+            taken + Duration::hours(4),
+            "confirmed",
+        )
+        .await;
+        let uid: String =
+            sqlx::query_scalar("SELECT uid FROM bookings WHERE event_type_id = ? AND start_at = ?")
+                .bind(&et_id)
+                .bind(
+                    (taken + Duration::hours(4))
+                        .format("%Y-%m-%dT%H:%M:%S")
+                        .to_string(),
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        // The pre-#166 check ran against the owner, who is free at 10:00 —
+        // which is exactly how the guest got offered a slot Bob could not take.
+        assert!(
+            fetch_busy_times_for_user_ex(
+                &pool,
+                &owner,
+                taken,
+                taken_end,
+                chrono_tz::Tz::UTC,
+                Some(&et_id),
+                None,
+                None,
+            )
+            .await
+            .is_empty(),
+            "the event type owner is free at 10:00; only Bob is busy"
+        );
+
+        let hosts = reschedule_hosts(&pool, &uid, &owner).await;
+        let busy = reschedule_busy_source(
+            &pool,
+            &hosts,
+            &et_id,
+            taken,
+            taken_end,
+            chrono_tz::Tz::UTC,
+            "",
+            "",
+        )
+        .await;
+        assert!(
+            !busy_source_is_free(&busy, taken, taken_end),
+            "the slot must be busy: it is taken on the assigned member's calendar"
+        );
+    }
+
+    /// The reschedule page's host profile follows the booking too: the guest
+    /// must not be shown the event type owner as their host (#166).
+    #[tokio::test]
+    async fn reschedule_host_profile_shows_the_booking_host() {
+        let pool = setup_test_db().await;
+        let (owner, _, _) = seed_test_data(&pool).await;
+        let bob = insert_role_user(&pool, "bob@profile166.test", "user").await;
+        let (team, et_id) = insert_team_with_et(
+            &pool,
+            "profile166",
+            "profile166-et",
+            &[(&owner, "member"), (&bob, "member")],
+        )
+        .await;
+        sqlx::query("UPDATE teams SET name = 'Support' WHERE id = ?")
+            .bind(&team)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let start = NaiveDate::from_ymd_opt(2026, 3, 17)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+
+        insert_booking(&pool, &et_id, Some(&bob), start, "confirmed").await;
+        let uid: String =
+            sqlx::query_scalar("SELECT uid FROM bookings WHERE event_type_id = ? LIMIT 1")
+                .bind(&et_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let assigned_hosts = reschedule_hosts(&pool, &uid, &owner).await;
+        let profile = reschedule_host_profile(&pool, &assigned_hosts, &et_id).await;
+        assert_eq!(profile.name, "bob@profile166.test");
+        assert_eq!(profile.user_id.as_deref(), Some(bob.as_str()));
+        assert!(
+            profile.team.is_none(),
+            "a round-robin booking is with one person"
+        );
+
+        // Collective: the booking belongs to the team, so the team card renders.
+        sqlx::query("UPDATE event_types SET scheduling_mode = 'collective' WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        insert_booking(&pool, &et_id, None, start + Duration::hours(2), "confirmed").await;
+        let uid2: String = sqlx::query_scalar(
+            "SELECT uid FROM bookings WHERE event_type_id = ? AND assigned_user_id IS NULL",
+        )
+        .bind(&et_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let collective_hosts = reschedule_hosts(&pool, &uid2, &owner).await;
+        let team_profile = reschedule_host_profile(&pool, &collective_hosts, &et_id).await;
+        assert_eq!(team_profile.name, "Support");
+        assert_eq!(team_profile.user_id, None);
+        assert_eq!(
+            team_profile.team.map(|t| t.members.len()),
+            Some(2),
+            "the team card lists the eligible roster"
         );
     }
 
@@ -22395,6 +25341,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -22459,6 +25406,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -22512,6 +25460,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -22611,6 +25560,7 @@ mod tests {
             0,
             days_to_monday,
             14,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -22681,6 +25631,7 @@ mod tests {
             0,
             days_to_sat,
             2, // just Sat + Sun
+            None,
             Tz::UTC,
             Tz::UTC,
             busy,
@@ -22725,6 +25676,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             busy,
@@ -22777,6 +25729,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             busy,
@@ -22825,6 +25778,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             busy,
@@ -22870,6 +25824,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             busy,
@@ -22997,6 +25952,7 @@ mod tests {
             0,
             days_to_monday,
             3,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -23073,6 +26029,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -23128,6 +26085,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -23790,6 +26748,7 @@ mod tests {
             0,
             start,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             busy,
@@ -24322,16 +27281,14 @@ mod tests {
     #[test]
     fn validate_booking_input_empty_name() {
         let result = validate_booking_input("", "user@example.com", &None);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Name"));
+        assert_eq!(result, Err("validate-name-length"));
     }
 
     #[test]
     fn validate_booking_input_name_too_long() {
         let long_name = "a".repeat(256);
         let result = validate_booking_input(&long_name, "user@example.com", &None);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Name"));
+        assert_eq!(result, Err("validate-name-length"));
     }
 
     #[test]
@@ -24343,23 +27300,19 @@ mod tests {
     #[test]
     fn validate_booking_input_empty_email() {
         let result = validate_booking_input("Jane", "", &None);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.contains("Email") || err.contains("email"));
+        assert_eq!(result, Err("validate-email-length"));
     }
 
     #[test]
     fn validate_booking_input_email_no_at() {
         let result = validate_booking_input("Jane", "userexample.com", &None);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("email"));
+        assert_eq!(result, Err("validate-email-invalid"));
     }
 
     #[test]
     fn validate_booking_input_email_no_domain_dot() {
         let result = validate_booking_input("Jane", "user@localhost", &None);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("email"));
+        assert_eq!(result, Err("validate-email-invalid"));
     }
 
     #[test]
@@ -24372,8 +27325,7 @@ mod tests {
     fn validate_booking_input_notes_too_long() {
         let long_notes = Some("x".repeat(5001));
         let result = validate_booking_input("Jane", "jane@example.com", &long_notes);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Notes"));
+        assert_eq!(result, Err("validate-notes-length"));
     }
 
     #[test]
@@ -24387,6 +27339,58 @@ mod tests {
     fn validate_booking_input_none_notes() {
         let result = validate_booking_input("Jane", "jane@example.com", &None);
         assert!(result.is_ok());
+    }
+
+    /// The guest cap is the only Rust-side message with a plural selector, and
+    /// a wrong category is invisible: Fluent falls through to `other`, the page
+    /// still renders, and only a reader of that language notices. Polish is the
+    /// case that motivated it, selecting one/few/many where English has two
+    /// forms.
+    #[test]
+    fn the_guest_cap_message_pluralises_per_locale() {
+        let guests = Some(
+            "a@example.com,b@example.com,c@example.com,d@example.com,e@example.com,f@example.com"
+                .to_string(),
+        );
+        let cap = |max: i32, lang: &str| {
+            parse_additional_guests(&guests, max, "guest@example.com", lang)
+                .expect_err("six guests must overflow every cap this test uses")
+        };
+
+        for (lang, _label) in crate::i18n::supported_with_labels() {
+            let one = cap(1, lang);
+            let two = cap(2, lang);
+            for (n, msg) in [(1, &one), (2, &two)] {
+                assert!(
+                    !msg.contains('{') && !msg.contains("guests-too-many"),
+                    "{lang} left the message unresolved at max={n}: {msg}"
+                );
+            }
+            // Comparing the two renderings directly would pass on a message
+            // with no selector at all, since the interpolated numeral alone
+            // makes them differ. Normalise the digit away: what must differ is
+            // the wording around it.
+            assert_ne!(
+                one,
+                two.replace('2', "1"),
+                "{lang} says the same thing for one guest and for two apart \
+                 from the numeral, so the plural selector is not selecting"
+            );
+            assert!(
+                two.contains('2'),
+                "{lang} dropped the count from the plural form: {two}"
+            );
+        }
+
+        // Polish selects a third category at 5. Its wording coincides with the
+        // `few` form here (both take the genitive plural after "najwyżej"), so
+        // the property worth pinning is that the variant exists and resolves,
+        // not that it reads differently.
+        let many = cap(5, "pl");
+        assert!(
+            !many.contains('{') && many.contains('5'),
+            "pl `many` variant did not resolve: {many}"
+        );
     }
 
     // --- validate_date_not_too_far tests ---
@@ -24489,6 +27493,150 @@ mod tests {
         assert_eq!(hex_to_rgb(""), None);
         assert_eq!(hex_to_rgb("12345"), None);
         assert_eq!(hex_to_rgb("gggggg"), None);
+    }
+
+    #[test]
+    fn hsl_round_trips_through_hex() {
+        for hex in [
+            "#2563eb", "#f4f4f5", "#18181b", "#ffffff", "#000000", "#be1621",
+        ] {
+            let (h, s, l) = hex_to_hsl(hex).expect("valid hex");
+            assert_eq!(hsl_to_hex(h, s, l), hex, "round trip for {}", hex);
+        }
+        assert_eq!(hex_to_hsl("nothex"), None);
+    }
+
+    /// Splits the generated CSS into its `:root` and `html.dark` halves.
+    fn theme_blocks(css: &str) -> (String, String) {
+        let (light, dark) = css.split_once("html.dark").expect("both blocks present");
+        (light.to_string(), dark.to_string())
+    }
+
+    #[test]
+    fn custom_theme_derives_a_dark_palette_for_a_light_one() {
+        // Regression test for #177: dark mode used to repeat the light colors.
+        let css = custom_theme_css("#be1621", "#a01219", "#f5f4f0", "#ffffff", "#1a1b38");
+        let (light, dark) = theme_blocks(&css);
+        assert!(light.contains("--bg:#f5f4f0"), "{}", light);
+        assert!(light.contains("--surface:#ffffff"), "{}", light);
+        assert!(
+            !dark.contains("--bg:#f5f4f0"),
+            "dark bg must differ: {}",
+            dark
+        );
+        assert!(!dark.contains("--surface:#ffffff"), "{}", dark);
+
+        // Every dark neutral is actually dark, and the text is actually light.
+        for var in ["--bg", "--surface", "--border"] {
+            let hex = css_var(&dark, var);
+            let (_, _, l) = hex_to_hsl(&hex).expect("derived hex");
+            assert!(l < 0.3, "{} should be dark, got {} (l={})", var, hex, l);
+        }
+        for var in ["--text", "--text-secondary", "--text-muted"] {
+            let hex = css_var(&dark, var);
+            let (_, _, l) = hex_to_hsl(&hex).expect("derived hex");
+            assert!(l > 0.5, "{} should be light, got {} (l={})", var, hex, l);
+        }
+
+        // The brand accent is untouched in both modes.
+        assert!(light.contains("--accent:#be1621"), "{}", light);
+        assert!(dark.contains("--accent:#be1621"), "{}", dark);
+    }
+
+    #[test]
+    fn custom_theme_keeps_an_already_dark_palette() {
+        let css = custom_theme_css("#bd93f9", "#caa6fc", "#282a36", "#44475a", "#f8f8f2");
+        let (_, dark) = theme_blocks(&css);
+        assert_eq!(css_var(&dark, "--bg"), "#282a36");
+        assert_eq!(css_var(&dark, "--surface"), "#44475a");
+        assert_eq!(css_var(&dark, "--text"), "#f8f8f2");
+        // Supporting neutrals are still derived so borders match the surface.
+        let (_, _, border_l) = hex_to_hsl(&css_var(&dark, "--border")).expect("derived hex");
+        let (_, _, surface_l) = hex_to_hsl("#44475a").expect("valid hex");
+        assert!(border_l > surface_l, "border should sit above the surface");
+    }
+
+    #[test]
+    fn custom_theme_derives_for_a_mid_tone_background() {
+        // A background at mid lightness is still a light palette when the text
+        // is darker than it; an absolute lightness threshold would miss this.
+        let css = custom_theme_css("#2563eb", "#1d4ed8", "#7a7a80", "#8e8e94", "#111111");
+        let (_, dark) = theme_blocks(&css);
+        let (_, _, bg_l) = hex_to_hsl(&css_var(&dark, "--bg")).expect("derived hex");
+        assert!(bg_l < 0.3, "mid-tone palette should still get a dark bg");
+    }
+
+    #[test]
+    fn custom_theme_tolerates_surrounding_whitespace() {
+        // The admin form stores the pasted value as-is, and validate_hex trims
+        // before measuring, so a padded color reaches the formatter intact.
+        let padded = custom_theme_css(" #be1621 ", "#a01219", "#f5f4f0", "#ffffff", "#1a1b38");
+        let clean = custom_theme_css("#be1621", "#a01219", "#f5f4f0", "#ffffff", "#1a1b38");
+        assert_eq!(padded, clean);
+        assert!(
+            padded.contains("--accent-subtle:rgba(190,22,33,0.08)"),
+            "accent must not parse as black: {}",
+            padded
+        );
+    }
+
+    #[tokio::test]
+    async fn build_theme_css_derives_dark_from_stored_custom_colors() {
+        let pool = setup_test_db().await;
+        sqlx::query(
+            "UPDATE auth_config SET theme = 'custom', custom_accent = '#be1621', custom_accent_hover = '#a01219', \
+             custom_bg = '#f5f4f0', custom_surface = '#ffffff', custom_text = '#1a1b38' WHERE id = 'singleton'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let css = build_theme_css(&pool).await;
+        let (light, dark) = theme_blocks(&css);
+        assert_eq!(css_var(&light, "--bg"), "#f5f4f0");
+        assert_ne!(css_var(&dark, "--bg"), "#f5f4f0");
+        let (_, _, dark_bg_l) = hex_to_hsl(&css_var(&dark, "--bg")).expect("derived hex");
+        assert!(dark_bg_l < 0.3, "stored custom theme must yield a dark bg");
+    }
+
+    #[tokio::test]
+    async fn build_theme_css_derives_dark_when_custom_colors_are_unset() {
+        // theme='custom' with the columns still NULL falls back to the default
+        // light palette, which must also produce a usable dark block.
+        let pool = setup_test_db().await;
+        sqlx::query("UPDATE auth_config SET theme = 'custom' WHERE id = 'singleton'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let css = build_theme_css(&pool).await;
+        assert!(
+            !css.is_empty(),
+            "unset custom colors must not blank the theme"
+        );
+        let (_, dark) = theme_blocks(&css);
+        let (_, _, dark_bg_l) = hex_to_hsl(&css_var(&dark, "--bg")).expect("derived hex");
+        assert!(dark_bg_l < 0.3, "{}", dark);
+    }
+
+    #[test]
+    fn custom_theme_rejects_invalid_hex() {
+        assert_eq!(
+            custom_theme_css("red", "#1d4ed8", "#fff", "#ffffff", "#000000"),
+            ""
+        );
+    }
+
+    /// Reads `--name:<value>;` out of a generated theme block.
+    fn css_var(block: &str, name: &str) -> String {
+        let start = block
+            .find(&format!("{}:", name))
+            .unwrap_or_else(|| panic!("{} missing from {}", name, block))
+            + name.len()
+            + 1;
+        let rest = &block[start..];
+        let end = rest.find([';', '}']).unwrap_or(rest.len());
+        rest[..end].to_string()
     }
 
     #[test]
@@ -24922,12 +28070,12 @@ mod tests {
         assert!(!is_safe_company_link(""));
     }
 
-    // --- fetch_busy_times_for_user_ex exclude_booking_id tests ---
+    // --- fetch_busy_times_for_user_ex booking exclusion tests ---
 
     #[tokio::test]
     async fn fetch_busy_times_ex_excludes_specified_booking() {
         let pool = setup_test_db().await;
-        let (user_id, _, et_id) = seed_test_data(&pool).await;
+        let (user_id, account_id, et_id) = seed_test_data(&pool).await;
 
         let booking_id = uuid::Uuid::new_v4().to_string();
         let cancel_tok = uuid::Uuid::new_v4().to_string();
@@ -24939,7 +28087,40 @@ mod tests {
             .bind(&resched_tok)
             .execute(&pool).await.unwrap();
 
-        // Without exclusion: booking shows as busy
+        // A successful CalDAV write followed by sync creates a second local
+        // representation of the same booking under the same iCalendar UID.
+        let source_id = uuid::Uuid::new_v4().to_string();
+        let calendar_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO caldav_sources (id, account_id, name, url, username) \
+             VALUES (?, ?, 'Write calendar', 'https://calendar.test', 'host')",
+        )
+        .bind(&source_id)
+        .bind(&account_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO calendars (id, source_id, href, display_name, is_busy) \
+             VALUES (?, ?, '/write/', 'Write calendar', 1)",
+        )
+        .bind(&calendar_id)
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO events (id, calendar_id, uid, summary, start_at, end_at, status, transp) \
+             VALUES (?, ?, 'uid-ex1', 'Synced booking', '20260316T100000', \
+                     '20260316T103000', 'CONFIRMED', 'OPAQUE')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&calendar_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Without exclusion both local representations show as busy.
         let busy = fetch_busy_times_for_user_ex(
             &pool,
             &user_id,
@@ -24948,15 +28129,16 @@ mod tests {
             Tz::UTC,
             None,
             None,
+            None,
         )
         .await;
         assert_eq!(
             busy.len(),
-            1,
-            "Booking should be in busy times without exclusion"
+            2,
+            "booking row and synced calendar copy should both be busy without exclusion"
         );
 
-        // With exclusion: booking is excluded
+        // With both identifiers, neither representation blocks its own slot.
         let busy_ex = fetch_busy_times_for_user_ex(
             &pool,
             &user_id,
@@ -24965,11 +28147,12 @@ mod tests {
             Tz::UTC,
             None,
             Some(&booking_id),
+            Some("uid-ex1"),
         )
         .await;
         assert!(
             busy_ex.is_empty(),
-            "Excluded booking should not appear in busy times"
+            "excluded booking and its synced calendar copy should both disappear"
         );
     }
 
@@ -25004,6 +28187,7 @@ mod tests {
             Tz::UTC,
             None,
             Some(&booking_id_1),
+            None,
         )
         .await;
         assert_eq!(
@@ -25043,6 +28227,7 @@ mod tests {
             dt(2026, 3, 15, 0, 0),
             dt(2026, 3, 21, 23, 59),
             Tz::UTC,
+            None,
             None,
             None,
         )
@@ -25433,6 +28618,7 @@ mod tests {
             Tz::UTC,
             None,
             None,
+            None,
         )
         .await;
         assert!(
@@ -25449,6 +28635,7 @@ mod tests {
             Tz::UTC,
             None,
             Some(&bid),
+            None,
         )
         .await;
         assert!(
@@ -25592,6 +28779,90 @@ mod tests {
         );
     }
 
+    /// Render slots.html on the first bookable month, where the handler passes
+    /// `prev_month` as `None`, and verify the calendar payload carries an empty
+    /// string rather than the literal "none".
+    ///
+    /// Regression test for the same class as the `default(value='')` bug above:
+    /// minijinja renders a Rust `None` as "none", and `default()` does not
+    /// catch it because the value is defined, just none. The JS guard then saw
+    /// a truthy "none" and drew a back arrow pointing at ?month=none.
+    #[test]
+    fn slots_template_renders_absent_prev_month_as_empty() {
+        let mut env = minijinja::Environment::new();
+        env.set_undefined_behavior(minijinja::UndefinedBehavior::Lenient);
+        env.set_loader(minijinja::path_loader("templates"));
+        crate::i18n::register(&mut env);
+        let tmpl = env
+            .get_template("slots.html")
+            .expect("slots.html should load");
+
+        // Exactly what build_month_params hands the template.
+        let render = |prev: Option<String>| {
+            tmpl.render(context! {
+                event_type => context! { slug => "intro", title => "Intro Call", duration_min => 30 },
+                host_name => "Alice",
+                username => "alice",
+                days => Vec::<minijinja::Value>::new(),
+                available_dates => Vec::<String>::new(),
+                month_label => "March 2026",
+                month_year => "2026-03",
+                prev_month => prev,
+                next_month => Some("2026-04".to_string()),
+                first_weekday => 0,
+                days_in_month => 31,
+                today_date => "2026-03-14",
+                guest_tz => "UTC",
+            })
+            .expect("slots.html should render")
+        };
+        let payload_line = |rendered: &str, key: &str| {
+            rendered
+                .lines()
+                .find(|l| l.contains(&format!("\"{key}\"")))
+                .unwrap_or_else(|| panic!("the calendar payload must carry {key}"))
+                .trim()
+                .to_string()
+        };
+
+        let first_month = render(None);
+        assert_eq!(
+            payload_line(&first_month, "prevMonth"),
+            "\"prevMonth\": \"\",",
+            "an absent previous month must serialise as an empty string, not \"none\""
+        );
+        assert!(
+            first_month.contains("\"hasPrevMonth\": false"),
+            "hasPrevMonth must be false when there is no previous month"
+        );
+
+        // Control: a previous month that does exist must still come through,
+        // so this cannot pass by blanking prevMonth unconditionally.
+        let later_month = render(Some("2026-02".to_string()));
+        assert_eq!(
+            payload_line(&later_month, "prevMonth"),
+            "\"prevMonth\": \"2026-02\","
+        );
+        assert!(
+            later_month.contains("\"hasPrevMonth\": true"),
+            "hasPrevMonth must be true when a previous month exists"
+        );
+
+        // The forward arrow is the already-correct sibling: same construct,
+        // unchanged by this fix, asserted so the two stay in step.
+        assert_eq!(
+            payload_line(&first_month, "nextMonth"),
+            "\"nextMonth\": \"2026-04\","
+        );
+
+        // The AJAX path must gate on the flag, matching the forward arrow,
+        // so a future regression in the payload cannot resurrect the arrow.
+        assert!(
+            first_month.contains("if (data.hasPrevMonth && data.prevMonth)"),
+            "the AJAX back arrow must gate on hasPrevMonth, as the forward arrow does"
+        );
+    }
+
     #[tokio::test]
     async fn compute_slots_blocked_override_skips_day() {
         let pool = setup_test_db().await;
@@ -25625,6 +28896,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -25673,6 +28945,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -25722,6 +28995,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -25780,6 +29054,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -25837,6 +29112,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![(busy_start, busy_end)]),
@@ -25884,6 +29160,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -25930,6 +29207,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -25981,6 +29259,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![(busy_start, busy_end)]),
@@ -26062,6 +29341,166 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "/auth/login"
+        );
+    }
+
+    // --- Vendored intl-tel-input bundle ---
+
+    #[tokio::test]
+    async fn intl_tel_input_assets_are_served_with_their_content_types() {
+        let (app, _, _, _) = setup_test_app().await;
+        let expected = [
+            ("intlTelInput.min.js", "application/javascript"),
+            ("intlTelInput.min.css", "text/css"),
+            ("utils.js", "application/javascript"),
+            ("flags.webp", "image/webp"),
+            ("flags@2x.webp", "image/webp"),
+            ("globe.webp", "image/webp"),
+            ("globe@2x.webp", "image/webp"),
+        ];
+        for (file, content_type) in expected {
+            let response = app
+                .clone()
+                .oneshot(get(&format!("/static/intl-tel-input/{file}")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{file} should be served");
+            let served = response
+                .headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                served.starts_with(content_type),
+                "{file} should be served as {content_type}, got {served}"
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(!bytes.is_empty(), "{file} should not be empty");
+        }
+    }
+
+    #[tokio::test]
+    async fn intl_tel_input_route_serves_only_the_vendored_files() {
+        // The handler matches names exactly rather than reading from a
+        // directory, so nothing outside the bundle is addressable.
+        let (app, _, _, _) = setup_test_app().await;
+        for probe in [
+            "nope.js",
+            "utils.js.map",
+            "UTILS.JS",
+            "..%2F..%2FCargo.toml",
+            "%2Fetc%2Fpasswd",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(get(&format!("/static/intl-tel-input/{probe}")))
+                .await
+                .unwrap();
+            assert_ne!(
+                response.status(),
+                200,
+                "{probe} must not resolve to a served file"
+            );
+        }
+    }
+
+    #[test]
+    fn vendored_utils_js_keeps_its_apache_notice() {
+        // utils.js is Google's libphonenumber under Apache-2.0, not the MIT
+        // licence covering the rest of the bundle. The notice has to survive
+        // any version bump, so assert on it rather than trusting the README.
+        let utils = include_str!("../../assets/intl-tel-input/utils.js");
+        let head = &utils[..utils.len().min(400)];
+        assert!(
+            head.contains("Apache-2.0"),
+            "utils.js must keep its Apache-2.0 SPDX header"
+        );
+        assert!(
+            head.contains("Copyright The Closure Library Authors"),
+            "utils.js must keep its copyright notice"
+        );
+        // Lazy loading uses a dynamic import(), which needs an ES module.
+        assert!(
+            utils.trim_end().ends_with("export default utils;"),
+            "utils.js must stay an ES module for loadUtils to work"
+        );
+    }
+
+    #[test]
+    fn book_template_phone_field_degrades_without_javascript() {
+        let mut env = minijinja::Environment::new();
+        env.set_undefined_behavior(minijinja::UndefinedBehavior::Lenient);
+        env.set_loader(minijinja::path_loader("templates"));
+        crate::i18n::register(&mut env);
+        let tmpl = env
+            .get_template("book.html")
+            .expect("book.html should load");
+
+        let render = |mode: &str| {
+            tmpl.render(context! {
+                event_type => context! { slug => "intro", title => "Intro Call", duration_min => 30 },
+                sms_phone_mode => mode,
+                phone_default_country => "+33",
+                form_phone => "",
+                host_name => "Alice",
+                username => "alice",
+            })
+            .expect("book.html should render")
+        };
+
+        let on = render("optional");
+        // The visible input keeps name="phone", so a browser that never runs
+        // the widget still posts the number and the server still normalises it.
+        assert!(
+            on.contains(r#"id="phone" name="phone""#),
+            "the phone input must keep its own name for the no-JS path"
+        );
+        assert!(
+            on.contains("/static/intl-tel-input/intlTelInput.min.js"),
+            "the widget script should be referenced"
+        );
+        assert!(
+            on.contains("loadUtils"),
+            "utils.js should be lazy-loaded, not linked eagerly"
+        );
+        assert!(
+            !on.contains(r#"<script src="/static/intl-tel-input/utils.js">"#),
+            "utils.js must not be fetched eagerly on every booking page"
+        );
+        // The dial code the operator configured is what seeds the country when
+        // the browser declines to name one.
+        assert!(
+            on.contains(r#"DEFAULT_DIAL_CODE = "+33""#),
+            "the configured dial code should reach the seed logic"
+        );
+        // Shared dial codes (+1, +7, +44) resolve by priority. Without this the
+        // name-sorted list makes +1 American Samoa.
+        assert!(
+            on.contains("c.priority") && on.contains("best.priority"),
+            "dial-code lookup must prefer the primary country"
+        );
+        // getNumber() returns "" until utils.js lands, so sync() has to build
+        // the number from the selected country in the meantime. Without this a
+        // guest who submits inside that window posts an empty phone.
+        assert!(
+            on.contains("getSelectedCountryData"),
+            "sync() must fall back to the picker's country before utils.js loads"
+        );
+        assert!(
+            on.contains("iti.promise"),
+            "a re-sync must replace the stopgap once libphonenumber is in"
+        );
+
+        // Off means the field, the widget and its stylesheet are all absent.
+        let off = render("off");
+        assert!(!off.contains(r#"id="phone""#), "no phone field when off");
+        // The theme block for .iti lives in base.html and is always present,
+        // exactly like the cap-widget one. What must not happen is fetching
+        // the bundle on a page with no phone field.
+        assert!(
+            !off.contains("/static/intl-tel-input/"),
+            "no widget asset should be fetched when phone collection is off"
         );
     }
 
@@ -26176,6 +29615,65 @@ mod tests {
         assert_eq!(response.status(), 200);
         let body = body_string(response).await;
         assert!(body.contains("Admin"), "Admin page should render");
+
+        // The SMS card is rendered from the provider registry, so every
+        // shipped gateway must show up without touching the template.
+        assert!(body.contains("SMS settings"), "SMS card should render");
+        for spec in crate::sms::PROVIDER_SPECS {
+            assert!(
+                body.contains(spec.label),
+                "SMS gateway {} should be offered",
+                spec.label
+            );
+        }
+    }
+
+    /// The TLS mode `<select>` marks exactly one option `selected`. Two would
+    /// be worse than none: a browser honours the last one, so an operator on
+    /// STARTTLS would be shown "None, unencrypted" and silently downgrade the
+    /// transport by saving the form untouched.
+    #[tokio::test]
+    async fn admin_smtp_tls_mode_select_marks_one_option() {
+        for (stored, expected_label) in [
+            ("starttls", "STARTTLS (port 587)"),
+            ("tls", "Implicit TLS (port 465)"),
+            ("none", "None, unencrypted (local MTA only)"),
+        ] {
+            let (app, pool, session, _) = setup_test_app().await;
+            sqlx::query(
+                "INSERT INTO smtp_config (id, host, port, username, password_enc, from_email, tls_mode, enabled) \
+                 VALUES (?, 'smtp.test', 587, '', '', 'noreply@test.com', ?, 1)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(stored)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let response = app
+                .oneshot(get_authed("/dashboard/admin", &session))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body = body_string(response).await;
+
+            let selected: Vec<&str> = [
+                "STARTTLS (port 587)",
+                "Implicit TLS (port 465)",
+                "None, unencrypted (local MTA only)",
+            ]
+            .into_iter()
+            .filter(|label| {
+                body.split("<option")
+                    .any(|opt| opt.contains(label) && opt.contains("selected"))
+            })
+            .collect();
+            assert_eq!(
+                selected,
+                vec![expected_label],
+                "tls_mode {stored} should select exactly {expected_label}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -28714,6 +32212,245 @@ mod tests {
         );
     }
 
+    /// Round-robin team event types on the creator's account — exactly how the
+    /// dashboard creates them, which is why resolving the host through
+    /// `accounts.user_id` picked the wrong person (#166). Alice is the assigned
+    /// member of the booking to reschedule, which sits at 14:00 on the 15th of
+    /// next month, far enough out that the whole day is inside the slot window
+    /// whatever today is. She is already booked at 10:00 on a *second* team
+    /// event type, so the clash is only visible on her calendar: the owner is
+    /// free all day, and `idx_bookings_no_overlap` (keyed by event type) does
+    /// not fire either. Returns (assigned member id, reschedule token, day).
+    async fn seed_round_robin_reschedule(pool: &SqlitePool) -> (String, String, NaiveDate) {
+        let (owner, account_id): (String, String) = sqlx::query_as(
+            "SELECT u.id, a.id FROM users u JOIN accounts a ON a.user_id = u.id \
+             WHERE u.username = 'testuser'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let alice = insert_role_user(pool, "alice@resched166.test", "user").await;
+        let alice_account = uuid::Uuid::new_v4().to_string();
+        let alice_source = uuid::Uuid::new_v4().to_string();
+        let alice_calendar = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO accounts (id, name, email, timezone, user_id) \
+             VALUES (?, 'Alice', 'alice@resched166.test', 'UTC', ?)",
+        )
+        .bind(&alice_account)
+        .bind(&alice)
+        .execute(pool)
+        .await
+        .unwrap();
+        // Keep the source fresh so the handler does not attempt network I/O.
+        // The cached event below represents a prior successful write + sync.
+        sqlx::query(
+            "INSERT INTO caldav_sources (id, account_id, name, url, username, last_synced, \
+             write_calendar_href) VALUES (?, ?, 'Alice calendar', \
+             'https://calendar.test', 'alice', datetime('now'), '/alice/')",
+        )
+        .bind(&alice_source)
+        .bind(&alice_account)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO calendars (id, source_id, href, display_name, is_busy) \
+             VALUES (?, ?, '/alice/', 'Alice calendar', 1)",
+        )
+        .bind(&alice_calendar)
+        .bind(&alice_source)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let team_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO teams (id, name, slug, visibility, created_by) \
+             VALUES (?, 'RR Team', 'rr-team', 'public', ?)",
+        )
+        .bind(&team_id)
+        .bind(&owner)
+        .execute(pool)
+        .await
+        .unwrap();
+        for member in [&owner, &alice] {
+            sqlx::query(
+                "INSERT INTO team_members (team_id, user_id, role, source) \
+                 VALUES (?, ?, 'member', 'direct')",
+            )
+            .bind(&team_id)
+            .bind(member)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let et_id = uuid::Uuid::new_v4().to_string();
+        let other_et_id = uuid::Uuid::new_v4().to_string();
+        for (id, slug) in [(&et_id, "rr-meeting"), (&other_et_id, "rr-other")] {
+            sqlx::query(
+                "INSERT INTO event_types (id, account_id, slug, title, duration_min, buffer_before, \
+                 buffer_after, min_notice_min, enabled, team_id, created_by_user_id, \
+                 scheduling_mode, timezone) \
+                 VALUES (?, ?, ?, 'RR Meeting', 30, 0, 0, 0, 1, ?, ?, 'round_robin', 'UTC')",
+            )
+            .bind(id)
+            .bind(&account_id)
+            .bind(slug)
+            .bind(&team_id)
+            .bind(&owner)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        // Open every day of the week so the assertions do not depend on which
+        // weekday the 15th falls on.
+        for day_of_week in 0..7 {
+            sqlx::query(
+                "INSERT INTO availability_rules (id, event_type_id, day_of_week, start_time, end_time) \
+                 VALUES (?, ?, ?, '09:00', '17:00')",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&et_id)
+            .bind(day_of_week)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        let today = Utc::now().date_naive();
+        let (year, month) = if today.month() == 12 {
+            (today.year() + 1, 1)
+        } else {
+            (today.year(), today.month() + 1)
+        };
+        let target = NaiveDate::from_ymd_opt(year, month, 15).unwrap();
+
+        // The booking being rescheduled has already been pushed to Alice's
+        // write calendar and synced back into `events`. This copy must be
+        // excluded by UID just like the `bookings` row is excluded by id.
+        sqlx::query(
+            "INSERT INTO events (id, calendar_id, uid, summary, start_at, end_at, status, transp) \
+             VALUES (?, ?, 'uid-r166', 'RR Meeting', ?, ?, 'CONFIRMED', 'OPAQUE')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&alice_calendar)
+        .bind(target.format("%Y%m%dT140000").to_string())
+        .bind(target.format("%Y%m%dT143000").to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+
+        insert_booking(
+            pool,
+            &other_et_id,
+            Some(&alice),
+            target.and_hms_opt(10, 0, 0).unwrap(),
+            "confirmed",
+        )
+        .await;
+        let resched_tok = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, \
+             guest_timezone, start_at, end_at, status, cancel_token, reschedule_token, \
+             assigned_user_id) \
+             VALUES (?, ?, 'uid-r166', 'Guest', 'guest@test.com', 'UTC', ?, ?, 'confirmed', ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&et_id)
+        .bind(target.format("%Y-%m-%dT14:00:00").to_string())
+        .bind(target.format("%Y-%m-%dT14:30:00").to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&resched_tok)
+        .bind(&alice)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        (alice, resched_tok, target)
+    }
+
+    /// End-to-end guard for #166: the slot grid a guest is offered when
+    /// rescheduling a round-robin team booking must come from the assigned
+    /// member's calendar. Before the fix it came from the event type owner's,
+    /// so the guest was offered a slot the assigned member was already booked
+    /// for — and the page named the owner as their host.
+    #[tokio::test]
+    async fn guest_reschedule_slot_grid_follows_the_assigned_member() {
+        let (app, pool, _, _) = setup_test_app().await;
+        let (_alice, resched_tok, target) = seed_round_robin_reschedule(&pool).await;
+        let day = target.format("%Y-%m-%d").to_string();
+
+        let response = app
+            .oneshot(get(&format!(
+                "/booking/reschedule/{}?tz=UTC&month={}",
+                resched_tok,
+                target.format("%Y-%m")
+            )))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = body_string(response).await;
+
+        assert!(
+            body.contains(&format!(r#""hostDate":"{}","hostTime":"11:00""#, day)),
+            "the grid must be populated for {}",
+            day
+        );
+        assert!(
+            !body.contains(&format!(r#""hostDate":"{}","hostTime":"10:00""#, day)),
+            "10:00 is taken on the assigned member's calendar and must not be offered"
+        );
+        assert!(
+            body.contains(&format!(r#""hostDate":"{}","hostTime":"14:00""#, day)),
+            "the slot the booking currently occupies must stay offered"
+        );
+        assert!(
+            body.contains("alice@resched166.test"),
+            "the page must show the assigned member as the host"
+        );
+    }
+
+    /// The submit-time re-check has to reject a slot the assigned member is
+    /// busy for, even though the event type owner is free then (#166).
+    #[tokio::test]
+    async fn guest_reschedule_post_rejects_slot_busy_for_the_assigned_member() {
+        let (app, pool, _, _) = setup_test_app().await;
+        let (_alice, resched_tok, target) = seed_round_robin_reschedule(&pool).await;
+
+        let csrf = "test-csrf-r166";
+        let body = format!(
+            "_csrf={}&date={}&time=10%3A00&tz=UTC",
+            csrf,
+            target.format("%Y-%m-%d")
+        );
+        let response = app
+            .oneshot(post_form_unauthed(
+                &format!("/booking/reschedule/{}", resched_tok),
+                csrf,
+                &body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(
+            body_string(response).await.contains("no longer available"),
+            "10:00 is taken on the assigned member's calendar"
+        );
+
+        let start_at: String =
+            sqlx::query_scalar("SELECT start_at FROM bookings WHERE reschedule_token = ?")
+                .bind(&resched_tok)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            start_at,
+            target.format("%Y-%m-%dT14:00:00").to_string(),
+            "the rejected reschedule must leave the booking where it was"
+        );
+    }
+
     // --- Admin accent/theme ---
 
     #[tokio::test]
@@ -29383,6 +33120,7 @@ mod tests {
             480, // 8 hours notice
             0,   // start from today
             1,   // just today
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![]),
@@ -29421,6 +33159,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![(busy_start, busy_end)]),
@@ -29438,6 +33177,7 @@ mod tests {
             0,
             days_to_monday,
             1,
+            None,
             Tz::UTC,
             Tz::UTC,
             BusySource::Individual(vec![(busy_start, busy_end)]),
@@ -29512,6 +33252,469 @@ mod tests {
         assert!(
             body.contains("Pending Guest"),
             "Pending bookings should appear in pending approval section"
+        );
+    }
+
+    // --- Booking form only asks for a phone number when SMS is enabled ---
+
+    #[tokio::test]
+    async fn book_form_shows_the_phone_field_only_when_sms_is_enabled() {
+        let (app, pool, _, et_id) = setup_test_app().await;
+        let date = (chrono::Utc::now() + chrono::Duration::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
+        let uri = format!(
+            "/testuser/test-meeting/book?date={}&time=10:00&tz=UTC",
+            date
+        );
+
+        let response = app.clone().oneshot(get(&uri)).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body = body_string(response).await;
+        assert!(
+            !body.contains("name=\"phone\""),
+            "phone field should be absent by default"
+        );
+
+        sqlx::query("UPDATE event_types SET sms_phone_mode = 'optional' WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let response = app.oneshot(get(&uri)).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body = body_string(response).await;
+        assert!(
+            body.contains("name=\"phone\""),
+            "phone field should appear once SMS is enabled"
+        );
+        // The country code shown in the hint comes from the SMS config.
+        assert!(body.contains(crate::sms::phone::DEFAULT_COUNTRY_CODE));
+    }
+
+    // --- Phone modes: off, optional, required ---
+
+    #[tokio::test]
+    async fn required_phone_mode_blocks_a_booking_with_no_number() {
+        let (app, pool, _, et_id) = setup_test_app().await;
+        sqlx::query("UPDATE event_types SET sms_phone_mode = 'required' WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let date = (chrono::Utc::now() + chrono::Duration::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        // The form marks the field required, and the server refuses too.
+        let response = app
+            .clone()
+            .oneshot(get(&format!(
+                "/testuser/test-meeting/book?date={}&time=10:00&tz=UTC",
+                date
+            )))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("id=\"phone\""), "phone field should render");
+        assert!(body.contains("required"), "phone field should be required");
+
+        let csrf = "test-csrf-phone-required";
+        let form = format!(
+            "_csrf={}&date={}&time=10%3A00&name=No+Phone&email=nophone%40test.com&notes=&phone=",
+            csrf, date
+        );
+        let response = app
+            .clone()
+            .oneshot(post_form_unauthed(
+                "/testuser/test-meeting/book",
+                csrf,
+                &form,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = body_string(response).await;
+        assert!(
+            body.contains("phone number"),
+            "expected the phone error: {}",
+            body
+        );
+
+        let count: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM bookings WHERE guest_email = 'nophone@test.com'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count.0, 0, "the booking must not have been stored");
+    }
+
+    #[tokio::test]
+    async fn optional_phone_mode_stores_a_normalized_number_and_tolerates_an_empty_one() {
+        let (app, pool, _, et_id) = setup_test_app().await;
+        sqlx::query("UPDATE event_types SET sms_phone_mode = 'optional' WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sms_config (id, provider, api_secret_enc, sender, default_country_code) \
+             VALUES ('cfg', 'sevenio', 'x', 'calrs', '+33')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let base = chrono::Utc::now() + chrono::Duration::days(3);
+        let csrf = "test-csrf-phone-optional";
+
+        // A national number is normalized to E.164 with the configured country.
+        let form = format!(
+            "_csrf={}&date={}&time=10%3A00&name=With+Phone&email=with%40test.com&notes=&phone=06+12+34+56+78",
+            csrf,
+            base.format("%Y-%m-%d")
+        );
+        let response = app
+            .clone()
+            .oneshot(post_form_unauthed(
+                "/testuser/test-meeting/book",
+                csrf,
+                &form,
+            ))
+            .await
+            .unwrap();
+        assert!(response.status() == 200 || response.status().is_redirection());
+        let stored: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT guest_phone FROM bookings WHERE guest_email = 'with@test.com'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored.and_then(|r| r.0).as_deref(),
+            Some("+33612345678"),
+            "national number should be stored as E.164"
+        );
+
+        // Leaving it empty is fine: the guest simply gets no SMS.
+        let form = format!(
+            "_csrf={}&date={}&time=11%3A00&name=No+Phone&email=without%40test.com&notes=&phone=",
+            csrf,
+            base.format("%Y-%m-%d")
+        );
+        let response = app
+            .oneshot(post_form_unauthed(
+                "/testuser/test-meeting/book",
+                csrf,
+                &form,
+            ))
+            .await
+            .unwrap();
+        assert!(response.status() == 200 || response.status().is_redirection());
+        let stored: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM bookings WHERE guest_email = 'without@test.com' AND guest_phone IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored.0, 1, "booking should be stored without a number");
+    }
+
+    // --- Only permitted users may put an event type into an SMS mode ---
+
+    #[tokio::test]
+    async fn non_admins_cannot_enable_sms_unless_the_policy_allows_it() {
+        let pool = setup_test_db().await;
+        let (_user_id, account_id, et_id) = seed_test_data(&pool).await;
+
+        // A plain member of the same instance.
+        let member_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO users (id, email, name, role, auth_provider, username, enabled) VALUES (?, 'member@example.com', 'Member', 'user', 'local', 'member', 1)")
+            .bind(&member_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let member: crate::models::User = sqlx::query_as("SELECT * FROM users WHERE id = ?")
+            .bind(&member_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let admin: crate::models::User =
+            sqlx::query_as("SELECT * FROM users WHERE role = 'admin' LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let _ = account_id;
+
+        // Default policy: admins only.
+        assert!(can_enable_sms(&pool, &admin).await);
+        assert!(!can_enable_sms(&pool, &member).await);
+
+        // A member's post is ignored on create, and carried forward on edit.
+        assert_eq!(
+            resolve_phone_mode(&pool, &member, Some("required"), None).await,
+            "off"
+        );
+        sqlx::query("UPDATE event_types SET sms_phone_mode = 'optional' WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_phone_mode(&pool, &member, Some("off"), Some(&et_id)).await,
+            "optional",
+            "a member must not be able to turn an admin's SMS setting off either"
+        );
+
+        // Opening the policy up lets members choose.
+        sqlx::query("UPDATE auth_config SET sms_allow_all_users = 1 WHERE id = 'singleton'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(can_enable_sms(&pool, &member).await);
+        assert_eq!(
+            resolve_phone_mode(&pool, &member, Some("required"), None).await,
+            "required"
+        );
+    }
+
+    // --- The daily cap stops sending without failing bookings ---
+
+    #[tokio::test]
+    async fn the_daily_cap_counts_todays_messages() {
+        let pool = setup_test_db().await;
+        assert_eq!(crate::sms::sent_today(&pool).await, 0);
+
+        for i in 0..3 {
+            sqlx::query(
+                "INSERT INTO sms_usage (id, event, provider, segments, cost, currency) \
+                 VALUES (?, 'confirmed', 'sevenio', 1, 0.075, 'EUR')",
+            )
+            .bind(format!("usage-{}", i))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(crate::sms::sent_today(&pool).await, 3);
+
+        let (cost, currency) = crate::sms::cost_today(&pool).await;
+        assert!((cost - 0.225).abs() < 1e-9, "cost was {}", cost);
+        assert_eq!(currency, "EUR");
+
+        // Yesterday's traffic does not count against today's allowance.
+        sqlx::query(
+            "INSERT INTO sms_usage (id, sent_at, event, provider) \
+             VALUES ('old', datetime('now', '-2 days'), 'reminder', 'sevenio')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(crate::sms::sent_today(&pool).await, 3);
+    }
+
+    // --- Guests can add the booking to their calendar from the page ---
+
+    #[tokio::test]
+    async fn booking_ics_is_served_for_a_valid_cancel_token() {
+        let (app, pool, _, et_id) = setup_test_app().await;
+        let booking_id = uuid::Uuid::new_v4().to_string();
+        let cancel_tok = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, start_at, end_at, status, cancel_token, reschedule_token) VALUES (?, ?, 'uid-ics', 'ICS Guest', 'ics@test.com', 'UTC', '2030-06-15T10:00:00', '2030-06-15T10:30:00', 'confirmed', ?, 'resched-ics')")
+            .bind(&booking_id)
+            .bind(&et_id)
+            .bind(&cancel_tok)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(get(&format!("/booking/ics/{}", cancel_tok)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .starts_with("text/calendar"));
+        let body = body_string(response).await;
+        assert!(body.contains("BEGIN:VCALENDAR"));
+        assert!(body.contains("UID:uid-ics"));
+
+        let response = app.oneshot(get("/booking/ics/not-a-token")).await.unwrap();
+        assert_eq!(response.status(), 404);
+    }
+
+    // --- Switching gateway must not reuse the previous gateway's credential ---
+
+    #[tokio::test]
+    async fn switching_sms_gateway_requires_a_fresh_credential() {
+        let (app, pool, session, _) = setup_test_app().await;
+        let csrf = "test-csrf-sms-switch";
+
+        // Configure Twilio.
+        let body = "_csrf=test-csrf-sms-switch&provider=twilio&api_key=AC123&api_secret=twilio-token&sender=%2B15551234567&base_url=&default_country_code=%2B33&enabled=on";
+        let response = app
+            .clone()
+            .oneshot(post_form("/dashboard/admin/sms", &session, csrf, body))
+            .await
+            .unwrap();
+        assert!(response.status().is_redirection());
+        let stored: (String, Option<String>) =
+            sqlx::query_as("SELECT provider, api_secret_enc FROM sms_config")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.0, "twilio");
+        let twilio_secret = stored.1.clone().expect("secret stored");
+
+        // Switching to another gateway with the secret field left empty must
+        // be refused rather than silently reusing the Twilio auth token.
+        let body = "_csrf=test-csrf-sms-switch&provider=sevenio&api_key=&api_secret=&sender=calrs&base_url=&default_country_code=%2B33&enabled=on";
+        let response = app
+            .clone()
+            .oneshot(post_form("/dashboard/admin/sms", &session, csrf, body))
+            .await
+            .unwrap();
+        assert!(response.status().is_redirection());
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            location.contains("error="),
+            "expected a rejection: {}",
+            location
+        );
+
+        let stored: (String, Option<String>) =
+            sqlx::query_as("SELECT provider, api_secret_enc FROM sms_config")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.0, "twilio", "the stored gateway must be unchanged");
+        assert_eq!(stored.1.as_deref(), Some(twilio_secret.as_str()));
+
+        // With a credential, the switch goes through and replaces the secret.
+        let body = "_csrf=test-csrf-sms-switch&provider=sevenio&api_key=&api_secret=seven-key&sender=calrs&base_url=&default_country_code=%2B33&enabled=on";
+        let response = app
+            .oneshot(post_form("/dashboard/admin/sms", &session, csrf, body))
+            .await
+            .unwrap();
+        assert!(response.status().is_redirection());
+
+        let config = crate::sms::load_config(&pool, &[0u8; 32])
+            .await
+            .unwrap()
+            .expect("configured");
+        assert_eq!(config.provider, "sevenio");
+        assert_eq!(config.api_secret, "seven-key");
+    }
+
+    // --- SMS gateway configuration round-trips through the database ---
+
+    #[tokio::test]
+    async fn sms_config_round_trips_through_the_database() {
+        let pool = setup_test_db().await;
+        let key = [7u8; 32];
+
+        // Nothing configured is the default state, and the booking form still
+        // needs a country code to render.
+        assert!(crate::sms::load_config(&pool, &key)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(crate::sms::load_status(&pool).await.unwrap().is_none());
+        assert_eq!(
+            crate::sms::default_country_code(&pool).await,
+            crate::sms::phone::DEFAULT_COUNTRY_CODE
+        );
+
+        let secret_enc = crate::crypto::encrypt_password(&key, "super-secret-token").unwrap();
+        sqlx::query(
+            "INSERT INTO sms_config (id, provider, api_key, api_secret_enc, sender, base_url, default_country_code, enabled)
+             VALUES ('cfg', 'gatewayapi', NULL, ?, 'calrs', 'https://gatewayapi.eu', '+45', 1)",
+        )
+        .bind(&secret_enc)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let config = crate::sms::load_config(&pool, &key)
+            .await
+            .unwrap()
+            .expect("configured");
+        assert_eq!(config.provider, crate::sms::kinds::GATEWAYAPI);
+        assert_eq!(config.api_secret, "super-secret-token");
+        assert_eq!(config.sender, "calrs");
+        assert_eq!(config.base_url, "https://gatewayapi.eu");
+        assert_eq!(crate::sms::default_country_code(&pool).await, "+45");
+
+        let status = crate::sms::load_status(&pool).await.unwrap().expect("row");
+        assert_eq!(status.provider_label, "GatewayAPI");
+        assert!(status.enabled);
+        assert!(!status.from_env);
+
+        // Disabling stops sends but keeps the row visible to the admin panel.
+        sqlx::query("UPDATE sms_config SET enabled = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(crate::sms::load_config(&pool, &key)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(crate::sms::load_status(&pool).await.unwrap().is_some());
+
+        // A row that no longer validates reads as "not configured" rather than
+        // failing inside a booking request.
+        sqlx::query("UPDATE sms_config SET enabled = 1, sender = ''")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(crate::sms::load_config(&pool, &key)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    // --- Upcoming bookings include guest phone when SMS notifications are enabled ---
+
+    #[tokio::test]
+    async fn dashboard_bookings_shows_guest_phone_for_sms_booking() {
+        let (app, pool, session, et_id) = setup_test_app().await;
+
+        sqlx::query("UPDATE event_types SET sms_phone_mode = 'optional' WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let booking_id = uuid::Uuid::new_v4().to_string();
+        let cancel_tok = uuid::Uuid::new_v4().to_string();
+        let resched_tok = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, start_at, end_at, status, cancel_token, reschedule_token, guest_phone) VALUES (?, ?, 'uid-phone-dash', 'Phone Guest', 'phone-dash@test.com', 'UTC', '2030-06-15T10:00:00', '2030-06-15T10:30:00', 'confirmed', ?, ?, '+15550000001')")
+            .bind(&booking_id)
+            .bind(&et_id)
+            .bind(&cancel_tok)
+            .bind(&resched_tok)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let response = app
+            .oneshot(get_authed("/dashboard/bookings", &session))
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(
+            body.contains("Phone Guest") && body.contains("+15550000001"),
+            "Upcoming booking should display the guest phone number when SMS is enabled"
         );
     }
 
@@ -29611,7 +33814,348 @@ mod tests {
         None
     }
 
+    /// Sentences that interpolate markup are rendered through `t(...) | safe`,
+    /// which turns off autoescaping for the whole string. Every value spliced
+    /// into one must therefore be escaped explicitly. A guest picks their own
+    /// name, so forgetting it once is stored XSS on the host's dashboard.
+    #[test]
+    fn safe_interpolated_sentences_escape_their_values() {
+        let mut env = minijinja::Environment::new();
+        env.set_undefined_behavior(minijinja::UndefinedBehavior::Lenient);
+        env.set_loader(minijinja::path_loader("templates"));
+        crate::i18n::register(&mut env);
+
+        let booking_row = context! {
+            id => "b1",
+            event_title => XSS_PAYLOAD_HTML,
+            guest_name => XSS_PAYLOAD_HTML,
+            guest_email => "guest@example.com",
+            start_at => "2026-03-16 10:00",
+        };
+        let cases: Vec<(&str, minijinja::Value)> = vec![
+            (
+                "dashboard_bookings.html",
+                context! {
+                    lang => "en", sidebar => context! {},
+                    bookings => vec![booking_row.clone()],
+                    pending_bookings => vec![booking_row.clone()],
+                    claimable_bookings => vec![booking_row.clone()],
+                },
+            ),
+            (
+                "dashboard_overview.html",
+                context! {
+                    lang => "en", sidebar => context! {},
+                    pending_bookings => vec![booking_row.clone()],
+                },
+            ),
+            (
+                "overrides.html",
+                context! { lang => "en", sidebar => context! {}, event_type_title => XSS_PAYLOAD_HTML },
+            ),
+            (
+                "invite_form.html",
+                context! { lang => "en", sidebar => context! {}, event_type_title => XSS_PAYLOAD_HTML },
+            ),
+            (
+                "troubleshoot.html",
+                context! { lang => "en", sidebar => context! {}, et_title => XSS_PAYLOAD_HTML },
+            ),
+            (
+                "source_write_setup.html",
+                context! { lang => "en", source_name => XSS_PAYLOAD_HTML },
+            ),
+            (
+                "auth/register.html",
+                context! { lang => "en", allowed_domains => XSS_PAYLOAD_HTML },
+            ),
+        ];
+
+        for (name, ctx) in cases {
+            let rendered = env
+                .get_template(name)
+                .unwrap_or_else(|e| panic!("{name} loads: {e}"))
+                .render(ctx)
+                .unwrap_or_else(|e| panic!("{name} renders: {e}"));
+            assert!(
+                !rendered.contains(XSS_PAYLOAD_HTML),
+                "{name} emitted an unescaped interpolated value"
+            );
+            assert!(
+                rendered.contains("&lt;script&gt;"),
+                "{name} did not render the payload at all — the test context is wrong"
+            );
+        }
+    }
+
     const XSS_PAYLOAD: &str = r#"\\'));alert(1);//"#;
+
+    /// The booking error page is the one screen a guest sees when something
+    /// goes wrong, so it must never fall back to English. Every argument to
+    /// the render helpers has to arrive already translated (or as a Fluent
+    /// key), which means no call site may pass a bare English sentence.
+    /// Fluent keys are kebab-case and contain no spaces; an English sentence
+    /// does. That is the whole check.
+    #[test]
+    fn booking_action_error_call_sites_pass_no_english() {
+        const HELPERS: &[&str] = &[
+            "render_booking_action_error(",
+            "render_booking_action_error_html(",
+            "render_booking_action_error_keys(",
+        ];
+
+        let src = std::fs::read_to_string("src/web/mod.rs").expect("read source");
+        let src = src
+            .split("\nmod tests {")
+            .next()
+            .unwrap_or(&src)
+            .to_string();
+
+        let mut offenders = Vec::new();
+        let mut checked = 0usize;
+        for helper in HELPERS {
+            let mut from = 0usize;
+            while let Some(off) = src[from..].find(helper) {
+                let at = from + off;
+                from = at + helper.len();
+                // Skip the definitions themselves.
+                let line_start = src[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                if src[line_start..at].contains("fn ") {
+                    continue;
+                }
+                // Collect the argument list up to the balancing paren.
+                let mut depth = 0i32;
+                let mut args = String::new();
+                for c in src[at + helper.len() - 1..].chars() {
+                    args.push(c);
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                checked += 1;
+                for literal in args.split('"').skip(1).step_by(2) {
+                    if literal.contains(' ') {
+                        offenders.push(format!("{helper} … {literal:?}"));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            checked >= 20,
+            "expected to find the error-page call sites, found {checked} — the scan broke"
+        );
+        assert!(
+            offenders.is_empty(),
+            "booking error page rendered from untranslated English:\n  {}",
+            offenders.join("\n  ")
+        );
+    }
+
+    /// Every host-facing page must pass `lang` into its render context. A
+    /// handler that forgets renders English regardless of the viewer's saved
+    /// preference, and nothing fails: the page still looks fine, just in the
+    /// wrong language. Three handlers shipped that way on this branch before
+    /// this test existed.
+    #[test]
+    fn every_host_render_site_passes_lang() {
+        const HOST_TEMPLATES: &[&str] = &[
+            "dashboard_overview.html",
+            "dashboard_event_types.html",
+            "dashboard_bookings.html",
+            "dashboard_sources.html",
+            "dashboard_teams.html",
+            "dashboard_internal.html",
+            "settings.html",
+            "admin.html",
+            "event_type_form.html",
+            "invite_form.html",
+            "source_form.html",
+            "source_test.html",
+            "source_write_setup.html",
+            "team_form.html",
+            "team_settings.html",
+            "troubleshoot.html",
+            "overrides.html",
+            "auth/login.html",
+            "auth/register.html",
+        ];
+
+        let mut offenders = Vec::new();
+        for file in ["src/web/mod.rs", "src/auth.rs"] {
+            let src = std::fs::read_to_string(file).expect("read source");
+            // Only the shipping code: the test module below renders templates
+            // with deliberately minimal contexts.
+            let src = src.split("\nmod tests {").next().unwrap_or(&src);
+            let lines: Vec<&str> = src.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let Some(name) = line
+                    .split_once("get_template(\"")
+                    .and_then(|(_, rest)| rest.split_once('"'))
+                    .map(|(name, _)| name)
+                else {
+                    continue;
+                };
+                if !HOST_TEMPLATES.contains(&name) {
+                    continue;
+                }
+                // The render call follows; take the context block after it.
+                let Some(start) = (i..lines.len().min(i + 400)).find(|&j| {
+                    lines[j].contains("render(context!")
+                        || lines[j].contains("render(minijinja::context!")
+                }) else {
+                    continue;
+                };
+                let mut depth = 0i32;
+                let mut block = String::new();
+                for line in lines.iter().skip(start).take(150) {
+                    block.push_str(line);
+                    block.push('\n');
+                    depth += line.matches('{').count() as i32;
+                    depth -= line.matches('}').count() as i32;
+                    if depth <= 0 && block.lines().count() > 1 {
+                        break;
+                    }
+                }
+                let passes_lang = block.contains("lang =>") || block.contains("lang,");
+                if !passes_lang {
+                    offenders.push(format!("{file}:{} renders {name} without lang", start + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "host pages rendered without a language:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// The `| escape` in a safe-filtered `t()` call is load-bearing, and the
+    /// render test above only covers the sites that exist today. This one is
+    /// structural: in any `t(...) | safe` call, every operand concatenated into
+    /// an argument must be a string literal, an `| escape`d expression, or a
+    /// nested `t()` (whose output is our own translation, not user data).
+    /// A new site that splices a bare variable in fails here.
+    #[test]
+    fn safe_filtered_translations_never_splice_bare_variables() {
+        let mut offenders = Vec::new();
+        for path in template_paths() {
+            let src = std::fs::read_to_string(&path).expect("read template");
+            for (n, line) in src.lines().enumerate() {
+                if !(line.contains("t(") && line.contains("| safe")) {
+                    continue;
+                }
+                for operand in concat_operands(line) {
+                    let trimmed = operand.trim();
+                    let literal = trimmed.starts_with('\'') || trimmed.starts_with('"');
+                    let escaped = trimmed.contains("| escape") || trimmed.contains("|escape");
+                    let translated = trimmed.starts_with("t(") || trimmed.starts_with("(t(");
+                    if !(literal || escaped || translated) {
+                        offenders.push(format!(
+                            "{}:{}: `{}` is spliced into a | safe string without | escape",
+                            path.display(),
+                            n + 1,
+                            trimmed
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "unescaped values in safe-filtered translations:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Every operand of every argument of a `t(...)` call on this line: the
+    /// argument list is split on top-level commas, then each argument on `~`.
+    fn concat_operands(line: &str) -> Vec<String> {
+        let mut operands = Vec::new();
+        let Some(open) = line.find("t(") else {
+            return operands;
+        };
+        let body = &line[open + 2..];
+
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        let mut current = String::new();
+        for ch in body.chars() {
+            match quote {
+                Some(q) => {
+                    current.push(ch);
+                    if ch == q {
+                        quote = None;
+                    }
+                }
+                None if ch == '\'' || ch == '"' => {
+                    current.push(ch);
+                    quote = Some(ch);
+                }
+                None if ch == '(' => {
+                    depth += 1;
+                    current.push(ch);
+                }
+                None if ch == ')' && depth > 0 => {
+                    depth -= 1;
+                    current.push(ch);
+                }
+                // End of the t(...) call.
+                None if ch == ')' => break,
+                None if (ch == ',' || ch == '~') && depth == 0 => {
+                    operands.push(std::mem::take(&mut current));
+                }
+                None => current.push(ch),
+            }
+        }
+        operands.push(current);
+
+        operands
+            .into_iter()
+            .map(|o| {
+                let o = o.trim().trim_start_matches('(').trim();
+                // Drop a leading `name=` so an argument is judged on its value,
+                // not its keyword.
+                match o.split_once('=') {
+                    Some((name, rest))
+                        if !name.is_empty()
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                    {
+                        rest.trim().to_string()
+                    }
+                    _ => o.to_string(),
+                }
+            })
+            .filter(|o| !o.is_empty())
+            .collect()
+    }
+
+    /// All `.html` files under `templates/`, recursively.
+    fn template_paths() -> Vec<std::path::PathBuf> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read templates dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "html") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(std::path::Path::new("templates"), &mut out);
+        out.sort();
+        out
+    }
+
+    const XSS_PAYLOAD_HTML: &str = "<script>alert(1)</script>";
 
     #[test]
     fn dashboard_event_types_delete_button_no_onclick_interpolation() {
@@ -29656,10 +34200,13 @@ mod tests {
         );
         // The payload should appear only inside the data-confirm attribute,
         // HTML-escaped. Backslashes pass through unchanged, apostrophes
-        // become &#x27;.
+        // become &#x27; — including the two the sentence itself puts around
+        // the title, since the whole string now comes back from Fluent and is
+        // escaped in one piece. The browser decodes them identically.
         assert!(
-            rendered
-                .contains(r#"data-confirm="Delete event type '\\&#x27;));alert(1);&#x2f;&#x2f;'"#),
+            rendered.contains(
+                r#"data-confirm="Delete event type &#x27;\\&#x27;));alert(1);&#x2f;&#x2f;&#x27;"#
+            ),
             "payload should be inside data-confirm only"
         );
     }
@@ -29702,7 +34249,9 @@ mod tests {
             "onclick must be the static safe form — no interpolation allowed",
         );
         assert!(
-            rendered.contains(r#"data-confirm="Remove source '\\&#x27;));alert(1);&#x2f;&#x2f;'"#),
+            rendered.contains(
+                r#"data-confirm="Remove source &#x27;\\&#x27;));alert(1);&#x2f;&#x2f;&#x27;"#
+            ),
             "payload should be inside data-confirm only"
         );
     }
@@ -29742,7 +34291,9 @@ mod tests {
             "onclick must be the static safe form — no interpolation allowed",
         );
         assert!(
-            rendered.contains(r#"data-confirm="Delete team '\\&#x27;));alert(1);&#x2f;&#x2f;'"#),
+            rendered.contains(
+                r#"data-confirm="Delete team &#x27;\\&#x27;));alert(1);&#x2f;&#x2f;&#x27;"#
+            ),
             "payload should be inside data-confirm only"
         );
     }
@@ -29912,5 +34463,625 @@ mod tests {
         assert!(embed_csp.contains("worker-src blob:"));
         assert!(embed_csp.contains("https://cap.example.com"));
         assert!(embed_csp.contains("https://cdn.jsdelivr.net"));
+    }
+
+    // --- Rolling booking horizon (migration 063) ---
+
+    /// Availability on every weekday, wide enough that "today" still has slots
+    /// left whatever time of day the suite runs.
+    fn horizon_rules() -> Vec<(i32, String, String)> {
+        (0..7)
+            .map(|d| (d, "00:00".to_string(), "23:30".to_string()))
+            .collect()
+    }
+
+    fn horizon_slots(horizon: Option<i32>, start_offset: i32, days_ahead: i32) -> Vec<SlotDay> {
+        compute_slots_from_rules(
+            &horizon_rules(),
+            30,
+            30,
+            0,
+            0,
+            0,
+            start_offset,
+            days_ahead,
+            horizon,
+            Tz::UTC,
+            Tz::UTC,
+            BusySource::Individual(vec![]),
+            &[],
+        )
+    }
+
+    fn host_today() -> NaiveDate {
+        Utc::now().with_timezone(&Tz::UTC).naive_local().date()
+    }
+
+    #[test]
+    fn compute_slots_null_horizon_offers_the_whole_window() {
+        let days = horizon_slots(None, 1, 10);
+        assert_eq!(days.len(), 10, "NULL horizon must not drop any day");
+        let last = (host_today() + Duration::days(10))
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_eq!(days.last().unwrap().date, last);
+    }
+
+    #[test]
+    fn compute_slots_horizon_boundary_is_inclusive() {
+        let horizon = 5i32;
+        let days = horizon_slots(Some(horizon), 1, 20);
+        let last_in = (host_today() + Duration::days(horizon as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+        let first_out = (host_today() + Duration::days(horizon as i64 + 1))
+            .format("%Y-%m-%d")
+            .to_string();
+        assert!(
+            days.iter().any(|d| d.date == last_in),
+            "the last in-horizon day must still be offered"
+        );
+        assert!(
+            !days.iter().any(|d| d.date == first_out),
+            "the first out-of-horizon day must not be offered"
+        );
+    }
+
+    #[test]
+    fn compute_slots_horizon_zero_offers_today_only() {
+        let today = host_today().format("%Y-%m-%d").to_string();
+        let days = horizon_slots(Some(0), 0, 10);
+        assert!(
+            days.iter().all(|d| d.date == today),
+            "a horizon of 0 must offer today and nothing else"
+        );
+        // Same window without a horizon reaches past today, so the assertion
+        // above is testing the clamp rather than an empty fixture.
+        assert!(
+            horizon_slots(None, 0, 10).iter().any(|d| d.date > today),
+            "fixture must reach beyond today when unbounded"
+        );
+    }
+
+    #[test]
+    fn compute_slots_min_notice_past_horizon_yields_no_slots() {
+        // Minimum notice pushes the earliest bookable slot beyond the horizon,
+        // so the two limits cross and nothing is bookable. That must render as
+        // an empty list rather than panicking.
+        let days = compute_slots_from_rules(
+            &horizon_rules(),
+            30,
+            30,
+            0,
+            0,
+            60 * 24 * 5,
+            0,
+            20,
+            Some(1),
+            Tz::UTC,
+            Tz::UTC,
+            BusySource::Individual(vec![]),
+            &[],
+        );
+        assert!(
+            days.is_empty(),
+            "crossed limits must yield zero slots, not an error"
+        );
+    }
+
+    #[test]
+    fn build_month_params_hides_next_month_past_horizon() {
+        let today = host_today();
+        let (_, _, _, _, next_month, _, _, _, _) =
+            build_month_params(today.year(), today.month(), Tz::UTC, Tz::UTC, "en", Some(0));
+        assert!(
+            next_month.is_none(),
+            "a horizon of 0 must drop the next-month link"
+        );
+    }
+
+    #[test]
+    fn build_month_params_keeps_next_month_within_horizon() {
+        let today = host_today();
+        let (_, _, _, _, far, _, _, _, _) = build_month_params(
+            today.year(),
+            today.month(),
+            Tz::UTC,
+            Tz::UTC,
+            "en",
+            Some(400),
+        );
+        assert!(far.is_some(), "a horizon past next month keeps the link");
+        let (_, _, _, _, unbounded, _, _, _, _) =
+            build_month_params(today.year(), today.month(), Tz::UTC, Tz::UTC, "en", None);
+        assert!(unbounded.is_some(), "NULL horizon keeps the link");
+    }
+
+    #[test]
+    fn horizon_last_date_fails_closed_on_a_negative_horizon() {
+        // parse_optional_day_count rejects negatives, so the column can only
+        // hold one if it is written directly. However it gets there, it must
+        // block every date rather than read as unlimited.
+        //
+        // Small negatives always did, because the arithmetic lands in the past
+        // on its own. A large one overflowed the representable calendar and
+        // returned None, which every caller treats as "no limit": the wrong
+        // direction to fail in, and the case this pins.
+        let now = host_today().and_hms_opt(9, 0, 0).unwrap();
+        let today = now.date();
+
+        assert_eq!(
+            parse_optional_day_count("-5"),
+            None,
+            "the form must never store a negative horizon in the first place"
+        );
+
+        for days in [-1, -400, -95_000_000, i32::MIN + 1, i32::MIN] {
+            let last = horizon_last_date(now, Some(days));
+            assert!(
+                last.is_some_and(|last| today > last),
+                "a negative horizon ({days}) must leave today itself unbookable, got {last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn horizon_last_date_survives_an_absurdly_large_horizon() {
+        // The form stores any non-negative i32, so a host who types a very
+        // large number to mean "no limit" must not take the booking page down.
+        assert_eq!(
+            parse_optional_day_count("2147483647"),
+            Some(i32::MAX),
+            "the form accepts the value that reaches horizon_last_date"
+        );
+        let now = host_today().and_hms_opt(9, 0, 0).unwrap();
+        assert_eq!(
+            horizon_last_date(now, Some(i32::MAX)),
+            None,
+            "a horizon past the representable calendar is effectively unlimited"
+        );
+    }
+
+    #[test]
+    fn build_month_params_survives_an_absurdly_large_horizon() {
+        let today = host_today();
+        let (_, _, _, _, next, _, _, _, _) = build_month_params(
+            today.year(),
+            today.month(),
+            Tz::UTC,
+            Tz::UTC,
+            "en",
+            Some(i32::MAX),
+        );
+        assert!(
+            next.is_some(),
+            "an unrepresentable horizon must not bound the month nav"
+        );
+    }
+
+    // --- Booking-time horizon guards on the five POST handlers ---
+
+    async fn booking_count(pool: &SqlitePool, et_id: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM bookings WHERE event_type_id = ?")
+            .bind(et_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A Monday roughly a month out: past any small horizon, and on a weekday
+    /// the seeded Mon-Fri availability covers.
+    fn far_future_monday() -> String {
+        let mut d = host_today() + Duration::days(28);
+        while d.weekday() != chrono::Weekday::Mon {
+            d += Duration::days(1);
+        }
+        d.format("%Y-%m-%d").to_string()
+    }
+
+    fn book_body(csrf: &str) -> String {
+        format!(
+            "_csrf={}&date={}&time=10:00&name=Guest&email=guest%40test.com&tz=UTC",
+            csrf,
+            far_future_monday()
+        )
+    }
+
+    /// End-to-end proof that a rejected booking speaks the guest's language.
+    /// The validator returns a Fluent key, the handler resolves it against
+    /// `Accept-Language`, and the error page renders the result: three steps,
+    /// each of which has shipped broken at least once, and none of which the
+    /// static guards can see through.
+    #[tokio::test]
+    async fn rejected_booking_error_page_follows_accept_language() {
+        let (app, pool, _, et_id) = setup_test_app().await;
+        let csrf = "csrf-bad-email-fr";
+        let body = format!(
+            "_csrf={}&date={}&time=10:00&name=Guest&email=not-an-email&tz=UTC",
+            csrf,
+            far_future_monday()
+        );
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/testuser/test-meeting/book")
+            .header("cookie", format!("__Host-calrs_csrf={}", csrf))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("accept-language", "fr-FR,fr;q=0.9")
+            .body(Body::from(body))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let html = body_string(response).await;
+
+        assert_eq!(
+            booking_count(&pool, &et_id).await,
+            0,
+            "an invalid email must not create a booking"
+        );
+        assert!(
+            html.contains(&crate::i18n::translate(
+                "fr",
+                "validate-email-invalid",
+                None
+            )),
+            "expected the French validation message, got:\n{html}"
+        );
+        assert!(
+            html.contains(&crate::i18n::translate(
+                "fr",
+                "bae-title-invalid-booking",
+                None
+            )),
+            "expected the French error title, got:\n{html}"
+        );
+        assert!(
+            !html.contains("Please enter a valid email address"),
+            "the English string leaked into a French response"
+        );
+        assert!(
+            !html.contains("validate-email-invalid"),
+            "the raw Fluent key reached the page"
+        );
+    }
+
+    async fn set_horizon(pool: &SqlitePool, et_id: &str, days: i32) {
+        sqlx::query("UPDATE event_types SET booking_horizon_days = ? WHERE id = ?")
+            .bind(days)
+            .bind(et_id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_booking_post_rejects_beyond_horizon() {
+        let (app, pool, _, et_id) = setup_test_app().await;
+        set_horizon(&pool, &et_id, 7).await;
+        let csrf = "csrf-horizon-legacy";
+        let response = app
+            .oneshot(post_form_unauthed(
+                "/testuser/test-meeting/book",
+                csrf,
+                &book_body(csrf),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            booking_count(&pool, &et_id).await,
+            0,
+            "a beyond-horizon POST must not create a booking"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_booking_post_allowed_when_horizon_null() {
+        // Identical request to the test above, with the horizon left NULL:
+        // isolates the horizon column as the reason for the rejection.
+        let (app, pool, _, et_id) = setup_test_app().await;
+        let csrf = "csrf-horizon-legacy-null";
+        let response = app
+            .oneshot(post_form_unauthed(
+                "/testuser/test-meeting/book",
+                csrf,
+                &book_body(csrf),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            booking_count(&pool, &et_id).await,
+            1,
+            "NULL horizon must leave the booking unblocked"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_booking_post_rejects_beyond_horizon() {
+        let (app, pool, _, et_id) = setup_test_app().await;
+        set_horizon(&pool, &et_id, 7).await;
+        let csrf = "csrf-horizon-user";
+        let response = app
+            .clone()
+            .oneshot(post_form_unauthed(
+                "/testuser/test-meeting/book",
+                csrf,
+                &book_body(csrf),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(booking_count(&pool, &et_id).await, 0);
+
+        // Control: same route, horizon cleared.
+        sqlx::query("UPDATE event_types SET booking_horizon_days = NULL WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let csrf2 = "csrf-horizon-user-ok";
+        app.oneshot(post_form_unauthed(
+            "/testuser/test-meeting/book",
+            csrf2,
+            &book_body(csrf2),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            booking_count(&pool, &et_id).await,
+            1,
+            "NULL horizon must leave the /u/ route unblocked"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_group_booking_post_rejects_beyond_horizon() {
+        let (app, pool, _, et_id) = setup_test_app().await;
+        // A second host makes the username a dynamic group ("a+b").
+        let other_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO users (id, email, name, role, auth_provider, username, enabled) VALUES (?, 'second@example.com', 'Second User', 'user', 'local', 'seconduser', 1)")
+            .bind(&other_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO accounts (id, name, email, timezone, user_id) VALUES (?, 'Second User', 'second@example.com', 'UTC', ?)")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&other_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        set_horizon(&pool, &et_id, 7).await;
+
+        let csrf = "csrf-horizon-dyn";
+        let response = app
+            .clone()
+            .oneshot(post_form_unauthed(
+                "/testuser+seconduser/test-meeting/book",
+                csrf,
+                &book_body(csrf),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            booking_count(&pool, &et_id).await,
+            0,
+            "a beyond-horizon POST must not create a dynamic-group booking"
+        );
+
+        // Control: the same POST with the horizon cleared must go through, so
+        // the assertion above is the guard firing rather than a dead route.
+        sqlx::query("UPDATE event_types SET booking_horizon_days = NULL WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let csrf2 = "csrf-horizon-dyn-ok";
+        app.oneshot(post_form_unauthed(
+            "/testuser+seconduser/test-meeting/book",
+            csrf2,
+            &book_body(csrf2),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            booking_count(&pool, &et_id).await,
+            1,
+            "NULL horizon must leave the dynamic-group route unblocked"
+        );
+    }
+
+    /// Seed a team plus a team event type sharing the test account, with the
+    /// same Mon-Fri availability as the personal fixture.
+    async fn seed_team_event_type(pool: &SqlitePool) -> (String, String) {
+        let (user_id, account_id): (String, String) = sqlx::query_as(
+            "SELECT u.id, a.id FROM users u JOIN accounts a ON a.user_id = u.id WHERE u.username = 'testuser'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+
+        let team_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO teams (id, name, slug, visibility, created_by) VALUES (?, 'Horizon Team', 'horizon-team', 'public', ?)")
+            .bind(&team_id)
+            .bind(&user_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO team_members (team_id, user_id, role, source) VALUES (?, ?, 'admin', 'direct')")
+            .bind(&team_id)
+            .bind(&user_id)
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let et_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO event_types (id, account_id, slug, title, duration_min, buffer_before, buffer_after, min_notice_min, enabled, team_id, created_by_user_id) \
+             VALUES (?, ?, 'team-sync', 'Team Sync', 30, 0, 0, 0, 1, ?, ?)",
+        )
+        .bind(&et_id)
+        .bind(&account_id)
+        .bind(&team_id)
+        .bind(&user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        for day in [1, 2, 3, 4, 5] {
+            sqlx::query("INSERT INTO availability_rules (id, event_type_id, day_of_week, start_time, end_time) VALUES (?, ?, ?, '09:00', '17:00')")
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(&et_id)
+                .bind(day)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+
+        (team_id, et_id)
+    }
+
+    #[tokio::test]
+    async fn group_booking_post_rejects_beyond_horizon() {
+        let (app, pool, _, _) = setup_test_app().await;
+        let (_, team_et_id) = seed_team_event_type(&pool).await;
+        set_horizon(&pool, &team_et_id, 7).await;
+
+        let csrf = "csrf-horizon-team";
+        let response = app
+            .clone()
+            .oneshot(post_form_unauthed(
+                "/team/horizon-team/team-sync/book",
+                csrf,
+                &book_body(csrf),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            booking_count(&pool, &team_et_id).await,
+            0,
+            "a beyond-horizon POST must not create a team booking"
+        );
+
+        // Control: the same POST with the horizon cleared must go through, so
+        // the assertion above is the guard firing rather than a dead route.
+        sqlx::query("UPDATE event_types SET booking_horizon_days = NULL WHERE id = ?")
+            .bind(&team_et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let csrf2 = "csrf-horizon-team-ok";
+        app.oneshot(post_form_unauthed(
+            "/team/horizon-team/team-sync/book",
+            csrf2,
+            &book_body(csrf2),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            booking_count(&pool, &team_et_id).await,
+            1,
+            "NULL horizon must leave the team route unblocked"
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_reschedule_post_rejects_beyond_horizon() {
+        let (app, pool, _, et_id) = setup_test_app().await;
+        set_horizon(&pool, &et_id, 7).await;
+        let cancel_tok = uuid::Uuid::new_v4().to_string();
+        let resched_tok = uuid::Uuid::new_v4().to_string();
+        let booking_id = insert_booking_at(
+            &pool,
+            &et_id,
+            &cancel_tok,
+            &resched_tok,
+            chrono::Duration::hours(48),
+        )
+        .await;
+        let before: String = sqlx::query_scalar("SELECT start_at FROM bookings WHERE id = ?")
+            .bind(&booking_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        let csrf = "csrf-horizon-resched";
+        let body = format!(
+            "_csrf={}&date={}&time=10:00&tz=UTC",
+            csrf,
+            far_future_monday()
+        );
+        let response = app
+            .oneshot(post_form_unauthed(
+                &format!("/booking/reschedule/{}", resched_tok),
+                csrf,
+                &body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let after: String = sqlx::query_scalar("SELECT start_at FROM bookings WHERE id = ?")
+            .bind(&booking_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            before, after,
+            "a beyond-horizon reschedule must not move the booking"
+        );
+    }
+
+    // --- Form round-trip, personal and team ---
+
+    #[tokio::test]
+    async fn team_event_type_form_round_trip_persists_horizon() {
+        // PR #114 shipped a limit that only persisted on personal event types.
+        // Assert the team UPDATE path carries the horizon too.
+        let (app, pool, session, _) = setup_test_app().await;
+        let (team_id, team_et_id) = seed_team_event_type(&pool).await;
+
+        let csrf = "csrf-horizon-team-form";
+        let body = format!(
+            "_csrf={}&title=Team+Sync&slug=team-sync&duration_min=30&booking_horizon_days=14&location_type=link&location_value=https%3A%2F%2Fmeet.example.com%2Froom&avail_days=1,2,3,4,5&avail_start=09:00&avail_end=17:00&scheduling_mode=round_robin",
+            csrf
+        );
+        let response = app
+            .oneshot(post_form(
+                &format!("/dashboard/group-event-types/{}/team-sync/edit", team_id),
+                &session,
+                csrf,
+                &body,
+            ))
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_redirection(),
+            "team update should redirect, got {}",
+            response.status()
+        );
+
+        let stored: Option<i32> =
+            sqlx::query_scalar("SELECT booking_horizon_days FROM event_types WHERE id = ?")
+                .bind(&team_et_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored,
+            Some(14),
+            "the horizon must survive a team form round-trip"
+        );
+    }
+
+    #[test]
+    fn parse_optional_day_count_treats_zero_as_a_value() {
+        assert_eq!(parse_optional_day_count(""), None);
+        assert_eq!(parse_optional_day_count("   "), None);
+        assert_eq!(parse_optional_day_count("0"), Some(0));
+        assert_eq!(parse_optional_day_count("14"), Some(14));
+        assert_eq!(parse_optional_day_count("-1"), None);
+        assert_eq!(parse_optional_day_count("abc"), None);
     }
 }

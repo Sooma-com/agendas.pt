@@ -4,7 +4,12 @@
   <meta charset="utf-8">
   <meta name="google" content="notranslate">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% set _et = embed_theme | default("") %}
+  {% if embed | default(false) and (_et == "light" or _et == "dark") %}
+  <meta name="color-scheme" content="{{ _et }}">
+  {% else %}
   <meta name="color-scheme" content="light dark">
+  {% endif %}
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
@@ -275,6 +280,28 @@
       --cap-spinner-color: var(--text);
       --cap-spinner-background-color: var(--border);
       --cap-widget-width: 480px;
+    }
+
+    /* intl-tel-input (guest phone field). Same approach as cap-widget above:
+       map the widget's own custom properties onto the theme variables, so it
+       follows dark mode and every custom preset without extra CSS. Its
+       defaults are hard-coded greys and a white dropdown, which would sit
+       badly on a dark surface. */
+    .iti {
+      --iti-border-color: var(--border);
+      --iti-dropdown-bg: var(--surface);
+      --iti-hover-color: var(--surface-hover);
+      --iti-dialcode-color: var(--text-muted);
+      --iti-arrow-color: var(--text-muted);
+      width: 100%;
+    }
+    .iti__search-input {
+      background: var(--surface);
+      color: var(--text);
+      border-bottom: 1px solid var(--border);
+    }
+    .iti__country.iti__highlight {
+      background-color: var(--surface-hover);
     }
 
     .btn {
