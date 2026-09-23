@@ -1689,6 +1689,54 @@ async fn about_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
     )
 }
 
+// --- Booking visibility on host-facing listings ---
+
+/// SQL predicate: the booking occupies this user's time. Mirrors the bookings
+/// sub-query in `fetch_busy_times_for_user_ex` (assigned to them, an
+/// unassigned personal booking they own, or an unassigned collective booking
+/// on a team they belong to), so the troubleshooter explains exactly what the
+/// slot engine blocks.
+///
+/// Expects the aliases `b` (bookings), `et` (event_types) and `a` (accounts,
+/// LEFT JOINed on `et.account_id`), and binds the user id as `?1`. Any
+/// further plain `?` in the query is numbered from `?2` onwards.
+macro_rules! booking_blocks_user_sql {
+    () => {
+        "(b.assigned_user_id = ?1
+          OR (b.assigned_user_id IS NULL AND a.user_id = ?1)
+          OR (b.assigned_user_id IS NULL AND et.team_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM team_members tm
+                WHERE tm.team_id = et.team_id AND tm.user_id = ?1)))"
+    };
+}
+
+/// SQL predicate: the booking belongs on this user's dashboard. Everything
+/// `booking_blocks_user_sql!` covers, plus bookings on event types they own,
+/// bookings they claimed as a watcher, and every booking of a team they
+/// administer.
+///
+/// Listings used to filter on `accounts.user_id` alone. Team event types hang
+/// off their creator's account, so the creator saw every team booking and the
+/// member a round-robin booking was actually assigned to saw none of them,
+/// even though the slot engine already counted it as their busy time.
+///
+/// Same aliases and `?1` contract as `booking_blocks_user_sql!`.
+macro_rules! booking_visible_to_user_sql {
+    () => {
+        concat!(
+            "(",
+            booking_blocks_user_sql!(),
+            "
+          OR a.user_id = ?1
+          OR b.claimed_by_user_id = ?1
+          OR (et.team_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM team_members tma
+                WHERE tma.team_id = et.team_id AND tma.user_id = ?1
+                  AND tma.role = 'admin')))"
+        )
+    };
+}
+
 // --- Dashboard (overview) ---
 
 async fn dashboard(
@@ -1713,24 +1761,26 @@ async fn dashboard(
         String,
         String,
         String,
-    )> = sqlx::query_as(
+    )> = sqlx::query_as(concat!(
         "SELECT b.id, b.guest_name, b.guest_email, b.start_at, b.end_at, et.title,
-                COALESCE(NULLIF(et.timezone, ''), u.timezone) AS stored_tz,
+                COALESCE(NULLIF(et.timezone, ''), u.timezone, 'UTC') AS stored_tz,
                 COALESCE(NULLIF(b.guest_timezone, ''), 'UTC') AS guest_tz
          FROM bookings b
          JOIN event_types et ON et.id = b.event_type_id
-         JOIN accounts a ON a.id = et.account_id
-         JOIN users u ON u.id = a.user_id
-         WHERE a.user_id = ? AND b.status = 'pending'
-         ORDER BY b.start_at",
-    )
+         LEFT JOIN accounts a ON a.id = et.account_id
+         LEFT JOIN users u ON u.id = a.user_id
+         WHERE ",
+        booking_visible_to_user_sql!(),
+        " AND b.status = 'pending'
+         ORDER BY b.start_at"
+    ))
     .bind(&user.id)
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
 
     let upcoming_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM bookings b JOIN event_types et ON et.id = b.event_type_id JOIN accounts a ON a.id = et.account_id WHERE a.user_id = ? AND b.status = 'confirmed' AND b.start_at >= datetime('now')")
+        sqlx::query_scalar(concat!("SELECT COUNT(*) FROM bookings b JOIN event_types et ON et.id = b.event_type_id LEFT JOIN accounts a ON a.id = et.account_id WHERE ", booking_visible_to_user_sql!(), " AND b.status = 'confirmed' AND b.start_at >= datetime('now')"))
             .bind(&user.id)
             .fetch_one(&state.pool)
             .await
@@ -2007,19 +2057,21 @@ async fn dashboard_bookings(
         String,
         String,
         String,
-    )> = sqlx::query_as(
+    )> = sqlx::query_as(concat!(
         "SELECT b.id, b.guest_name, b.guest_email, b.start_at, b.end_at, et.title,
-                COALESCE(NULLIF(et.timezone, ''), u.timezone) AS stored_tz,
+                COALESCE(NULLIF(et.timezone, ''), u.timezone, 'UTC') AS stored_tz,
                 COALESCE(NULLIF(b.guest_timezone, ''), 'UTC') AS guest_tz,
                 COALESCE(r.name, '') AS resource_name
          FROM bookings b
          JOIN event_types et ON et.id = b.event_type_id
-         JOIN accounts a ON a.id = et.account_id
-         JOIN users u ON u.id = a.user_id
+         LEFT JOIN accounts a ON a.id = et.account_id
+         LEFT JOIN users u ON u.id = a.user_id
          LEFT JOIN resources r ON r.id = b.assigned_resource_id
-         WHERE a.user_id = ? AND b.status = 'pending'
-         ORDER BY b.start_at",
-    )
+         WHERE ",
+        booking_visible_to_user_sql!(),
+        " AND b.status = 'pending'
+         ORDER BY b.start_at"
+    ))
     .bind(&user.id)
     .fetch_all(&state.pool)
     .await
@@ -2027,18 +2079,18 @@ async fn dashboard_bookings(
 
     let upcoming_bookings: Vec<(String, String, String, String, String, String, i32, String, String, String)> =
         sqlx::query_as(
-            "SELECT b.id, b.guest_name, b.guest_email, b.start_at, b.end_at, et.title, b.reschedule_by_host,
-                    COALESCE(NULLIF(et.timezone, ''), u.timezone) AS stored_tz,
+            concat!("SELECT b.id, b.guest_name, b.guest_email, b.start_at, b.end_at, et.title, b.reschedule_by_host,
+                    COALESCE(NULLIF(et.timezone, ''), u.timezone, 'UTC') AS stored_tz,
                     COALESCE(NULLIF(b.guest_timezone, ''), 'UTC') AS guest_tz,
                     COALESCE(r.name, '') AS resource_name
          FROM bookings b
          JOIN event_types et ON et.id = b.event_type_id
-         JOIN accounts a ON a.id = et.account_id
-         JOIN users u ON u.id = a.user_id
+         LEFT JOIN accounts a ON a.id = et.account_id
+         LEFT JOIN users u ON u.id = a.user_id
          LEFT JOIN resources r ON r.id = b.assigned_resource_id
-         WHERE a.user_id = ? AND b.status = 'confirmed' AND b.start_at >= datetime('now')
+         WHERE ", booking_visible_to_user_sql!(), " AND b.status = 'confirmed' AND b.start_at >= datetime('now')
          ORDER BY b.start_at
-         LIMIT 50",
+         LIMIT 50"),
         )
         .bind(&user.id)
         .fetch_all(&state.pool)
@@ -15178,15 +15230,17 @@ async fn troubleshoot(
     }
 
     // Bookings for this date
-    let bookings: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT b.start_at, b.end_at, b.guest_name, et2.title
+    let bookings: Vec<(String, String, String, String)> = sqlx::query_as(concat!(
+        "SELECT b.start_at, b.end_at, b.guest_name, et.title
          FROM bookings b
-         JOIN event_types et2 ON et2.id = b.event_type_id
-         JOIN accounts a ON a.id = et2.account_id
-         WHERE a.user_id = ? AND b.status IN ('confirmed', 'pending')
+         JOIN event_types et ON et.id = b.event_type_id
+         LEFT JOIN accounts a ON a.id = et.account_id
+         WHERE ",
+        booking_blocks_user_sql!(),
+        " AND b.status IN ('confirmed', 'pending')
            AND b.start_at < ? AND b.end_at > ?
-         ORDER BY b.start_at",
-    )
+         ORDER BY b.start_at"
+    ))
     .bind(&user.id)
     .bind(&day_end_iso)
     .bind(&day_start_iso)
@@ -29513,6 +29567,197 @@ mod tests {
             body.contains("Pending Guest"),
             "Pending bookings should appear in pending approval section"
         );
+    }
+
+    // --- Team bookings follow the booking, not the event type owner ---
+
+    async fn session_for(pool: &SqlitePool, user_id: &str) -> String {
+        let token = uuid::Uuid::new_v4().to_string();
+        let expires_at = (Utc::now() + Duration::days(30))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        sqlx::query("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)")
+            .bind(&token)
+            .bind(user_id)
+            .bind(&expires_at)
+            .execute(pool)
+            .await
+            .unwrap();
+        token
+    }
+
+    async fn insert_guest_booking(
+        pool: &SqlitePool,
+        et_id: &str,
+        assigned_user_id: Option<&str>,
+        guest_name: &str,
+        status: &str,
+        hour: u32,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, start_at, end_at, status, cancel_token, reschedule_token, confirm_token, assigned_user_id) VALUES (?, ?, ?, ?, 'guest@test.com', 'UTC', ?, ?, ?, ?, ?, ?, ?)")
+            .bind(&id)
+            .bind(et_id)
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(guest_name)
+            .bind(format!("2030-06-15T{:02}:00:00", hour))
+            .bind(format!("2030-06-15T{:02}:30:00", hour))
+            .bind(status)
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(assigned_user_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn page_for(app: &Router, uri: &str, session: &str) -> String {
+        body_string(app.clone().oneshot(get_authed(uri, session)).await.unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn dashboard_bookings_follow_round_robin_assignment() {
+        let (app, pool, owner_session, et_id) = setup_test_app().await;
+        let (alice, bob) = seed_team_for_event_type(&pool, &et_id).await;
+        insert_guest_booking(
+            &pool,
+            &et_id,
+            Some(&bob),
+            "Assigned To Bob",
+            "confirmed",
+            10,
+        )
+        .await;
+        insert_guest_booking(&pool, &et_id, Some(&bob), "Pending For Bob", "pending", 11).await;
+
+        let bob_s = session_for(&pool, &bob).await;
+        let alice_s = session_for(&pool, &alice).await;
+
+        let bob_page = page_for(&app, "/dashboard/bookings", &bob_s).await;
+        assert!(
+            bob_page.contains("Assigned To Bob"),
+            "assignee must see the confirmed booking"
+        );
+        assert!(
+            bob_page.contains("Pending For Bob"),
+            "assignee must see the pending booking"
+        );
+
+        let alice_page = page_for(&app, "/dashboard/bookings", &alice_s).await;
+        assert!(
+            !alice_page.contains("Assigned To Bob"),
+            "another member must not see it"
+        );
+        assert!(
+            !alice_page.contains("Pending For Bob"),
+            "another member must not see it"
+        );
+
+        let owner_page = page_for(&app, "/dashboard/bookings", &owner_session).await;
+        assert!(
+            owner_page.contains("Assigned To Bob"),
+            "event type owner keeps visibility"
+        );
+
+        let bob_overview = page_for(&app, "/dashboard", &bob_s).await;
+        assert!(
+            bob_overview.contains("Pending For Bob"),
+            "overview pending list follows the assignee"
+        );
+        let alice_overview = page_for(&app, "/dashboard", &alice_s).await;
+        assert!(!alice_overview.contains("Pending For Bob"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_bookings_collective_shows_to_every_member() {
+        let (app, pool, _, et_id) = setup_test_app().await;
+        let (alice, bob) = seed_team_for_event_type(&pool, &et_id).await;
+        sqlx::query("UPDATE event_types SET scheduling_mode = 'collective' WHERE id = ?")
+            .bind(&et_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        insert_guest_booking(&pool, &et_id, None, "Collective Guest", "confirmed", 12).await;
+
+        for member in [&alice, &bob] {
+            let s = session_for(&pool, member).await;
+            let page = page_for(&app, "/dashboard/bookings", &s).await;
+            assert!(
+                page.contains("Collective Guest"),
+                "every member of a collective booking sees it"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_bookings_team_admin_and_claimer_see_booking() {
+        let (app, pool, _, et_id) = setup_test_app().await;
+        let (_alice, bob) = seed_team_for_event_type(&pool, &et_id).await;
+        let team_id: String = sqlx::query_scalar("SELECT team_id FROM event_types WHERE id = ?")
+            .bind(&et_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let carol = insert_role_user(&pool, "carol@example.com", "user").await;
+        sqlx::query("INSERT INTO team_members (team_id, user_id, role, source) VALUES (?, ?, 'admin', 'direct')")
+            .bind(&team_id)
+            .bind(&carol)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let dave = insert_role_user(&pool, "dave@example.com", "user").await;
+        let booking =
+            insert_guest_booking(&pool, &et_id, Some(&bob), "Watched Guest", "confirmed", 13).await;
+        sqlx::query("UPDATE bookings SET claimed_by_user_id = ? WHERE id = ?")
+            .bind(&dave)
+            .bind(&booking)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let carol_s = session_for(&pool, &carol).await;
+        assert!(
+            page_for(&app, "/dashboard/bookings", &carol_s)
+                .await
+                .contains("Watched Guest"),
+            "team admin sees every team booking"
+        );
+        let dave_s = session_for(&pool, &dave).await;
+        assert!(
+            page_for(&app, "/dashboard/bookings", &dave_s)
+                .await
+                .contains("Watched Guest"),
+            "claimer sees the booking"
+        );
+    }
+
+    /// The troubleshooter predicate must agree with the slot engine: it counts
+    /// a booking against the assignee only, never against a team admin or
+    /// another member.
+    #[tokio::test]
+    async fn booking_blocks_user_matches_assignment() {
+        let pool = setup_test_db().await;
+        let (owner, _, et_id) = seed_test_data(&pool).await;
+        let (alice, bob) = seed_team_for_event_type(&pool, &et_id).await;
+        insert_guest_booking(&pool, &et_id, Some(&bob), "RR", "confirmed", 14).await;
+
+        let sql = concat!(
+            "SELECT COUNT(*) FROM bookings b
+             JOIN event_types et ON et.id = b.event_type_id
+             LEFT JOIN accounts a ON a.id = et.account_id
+             WHERE ",
+            booking_blocks_user_sql!()
+        );
+        for (user, expected) in [(&bob, 1i64), (&alice, 0), (&owner, 0)] {
+            let n: i64 = sqlx::query_scalar(sql)
+                .bind(user)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(n, expected, "blocks-user count for {}", user);
+        }
     }
 
     // --- Invalid date in booking ---
