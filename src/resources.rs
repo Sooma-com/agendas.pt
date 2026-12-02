@@ -21,25 +21,33 @@ use chrono_tz::Tz;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::utils::{
-    convert_event_to_tz, extract_vevent_field, extract_vevent_tzid, parse_ical_datetime,
-    split_vevents,
-};
+use crate::utils::{convert_event_to_tz, extract_vevent_field, parse_ical_datetime, split_vevents};
 
 /// Re-sync a resource feed when older than this many minutes.
 pub const SYNC_STALE_MINUTES: i64 = 5;
 
-/// Serializes the resource availability check + booking insert
-/// process-wide. SQLite gives us no cross-connection serialization here:
-/// the busy reads run on other pool connections and cannot see an
-/// uncommitted insert, so without this lock two concurrent bookings (even
-/// on different event types sharing a resource) could both see the
-/// resource as free. Bookings without resources never take this lock.
+/// Serializes every booking's availability checks and the write that
+/// claims the time, process-wide: new bookings (every booking core),
+/// guest reschedules and approvals. SQLite gives us no cross-connection
+/// serialization here: the busy reads run on pool connections and cannot
+/// see another request's uncommitted insert, so without this lock two
+/// concurrent bookings could both see a host or a shared resource as free.
+///
+/// Deadlock rule: never wait for this lock while holding a pool connection
+/// (a transaction or an `acquire`d connection). Holders read through the
+/// pool, so a request parked on the lock with a connection in hand could
+/// starve the holder. The booking cores take it before their transaction.
+///
+/// No network under the lock: no feed fetch, CalDAV sync, SMTP, DNS or
+/// sleep while holding it, or one slow server holds up every booking on
+/// the instance. Feeds and calendars are refreshed before it is taken, and
+/// the checks under it read cached data only (`check_and_pick`,
+/// `try_cached_blocking_intervals_for_event_type`).
 static BOOKING_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Acquire the process-wide resource booking lock. Hold it from before
-/// [`check_and_pick`] until after the booking row is committed, then drop
-/// it before any network write-back.
+/// Acquire the process-wide booking lock. Hold it from before the first
+/// submit-time availability check until after the booking row is
+/// committed, then drop it before any network write-back.
 pub async fn booking_lock() -> tokio::sync::MutexGuard<'static, ()> {
     BOOKING_LOCK.lock().await
 }
@@ -69,11 +77,15 @@ pub async fn fetch_feed(feed_url: &str) -> anyhow::Result<String> {
     // stored URL's host may have started resolving to an internal address
     // since (and background re-syncs are triggered from public pages).
     crate::caldav::validate_caldav_url(feed_url)?;
+    if reqwest::Url::parse(feed_url).is_ok_and(|u| crate::net_guard::url_refused(&u)) {
+        anyhow::bail!(crate::net_guard::REFUSED);
+    }
     // No redirects: following one would let a validated public URL bounce
-    // the request to an internal host (SSRF).
-    let client = reqwest::Client::builder()
+    // the request to an internal host (SSRF). The guarded resolver connects
+    // only to addresses it checked, so a second DNS answer cannot either
+    // (#363).
+    let client = crate::net_guard::client_builder()
         .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut resp = client.get(feed_url).send().await?;
     if !resp.status().is_success() {
@@ -94,7 +106,7 @@ pub async fn fetch_feed(feed_url: &str) -> anyhow::Result<String> {
             anyhow::bail!("feed exceeds {} bytes", MAX_FEED_BYTES);
         }
     }
-    let body = String::from_utf8_lossy(&raw).into_owned();
+    let body = crate::utils::normalize_line_endings(&String::from_utf8_lossy(&raw)).into_owned();
     if !is_calendar && !body.contains("BEGIN:VCALENDAR") {
         anyhow::bail!("URL did not return an ICS calendar");
     }
@@ -139,8 +151,10 @@ pub fn url_origin(url: &str) -> Option<(String, String, Option<u16>)> {
 }
 
 /// Extract `X-WR-CALNAME` from a feed body (used to auto-fill the name).
+/// Unfolded first: a long name is folded over several lines (#267).
 pub fn feed_calendar_name(body: &str) -> Option<String> {
-    body.lines()
+    crate::utils::unfold_ical(body)
+        .lines()
         .find(|l| l.starts_with("X-WR-CALNAME"))
         .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
         .filter(|s| !s.is_empty())
@@ -184,18 +198,32 @@ pub async fn sync_resource(
         vevents.truncate(MAX_FEED_EVENTS);
     }
 
+    let mut zones = crate::tzid::ResourceZones::new(&body);
     let mut seen: Vec<(String, String)> = Vec::new();
     let mut count = 0u32;
     for vevent in &vevents {
-        let uid = extract_vevent_field(vevent, "UID").unwrap_or_else(|| Uuid::new_v4().to_string());
-        let summary = extract_vevent_field(vevent, "SUMMARY");
-        let start_at = extract_vevent_field(vevent, "DTSTART").unwrap_or_default();
-        let end_at = extract_vevent_field(vevent, "DTEND").unwrap_or_default();
-        let status = extract_vevent_field(vevent, "STATUS");
-        let rrule = extract_vevent_field(vevent, "RRULE");
-        let recurrence_id = extract_vevent_field(vevent, "RECURRENCE-ID");
-        let transp = extract_vevent_field(vevent, "TRANSP");
-        let timezone = extract_vevent_tzid(vevent, "DTSTART");
+        // Unfolded once for the field reads below; the raw block is cached.
+        let fields = crate::utils::unfold_ical(vevent);
+        let uid =
+            extract_vevent_field(&fields, "UID").unwrap_or_else(|| Uuid::new_v4().to_string());
+        let summary = extract_vevent_field(&fields, "SUMMARY");
+        let start_at = extract_vevent_field(&fields, "DTSTART").unwrap_or_default();
+        let status = extract_vevent_field(&fields, "STATUS");
+        let rrule = extract_vevent_field(&fields, "RRULE");
+        if let Some(rule) = rrule.as_deref() {
+            crate::rrule::warn_if_unexpandable(rule, &start_at, &uid, resource_id);
+        }
+        let recurrence_id = extract_vevent_field(&fields, "RECURRENCE-ID");
+        let rdate = recurrence_id.is_none() && crate::rrule::has_rdate(&fields);
+        let transp = extract_vevent_field(&fields, "TRANSP");
+        let timezone = zones.event_timezone(&fields);
+        let end_zone = zones.field_timezone(&fields, "DTEND");
+        let end_at = crate::utils::extract_vevent_end_in(
+            &fields,
+            timezone.as_deref().and_then(crate::tzid::resolve_or_offset),
+            end_zone.as_deref().and_then(crate::tzid::resolve_or_offset),
+        )
+        .unwrap_or_default();
         // All-day events use VALUE=DATE ("20260730"), timed use full stamps.
         let all_day = start_at.len() == 8 && start_at.chars().all(|c| c.is_ascii_digit());
 
@@ -206,8 +234,8 @@ pub async fn sync_resource(
 
         let id = Uuid::new_v4().to_string();
         let _ = sqlx::query(
-            "INSERT INTO resource_events (id, resource_id, uid, recurrence_id, start_at, end_at, all_day, timezone, rrule, raw_ical, status, transp, summary)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO resource_events (id, resource_id, uid, recurrence_id, start_at, end_at, all_day, timezone, rrule, raw_ical, status, transp, summary, rdate)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(resource_id, uid, COALESCE(recurrence_id, '')) DO UPDATE SET
                start_at = excluded.start_at,
                end_at = excluded.end_at,
@@ -217,7 +245,8 @@ pub async fn sync_resource(
                raw_ical = excluded.raw_ical,
                status = excluded.status,
                transp = excluded.transp,
-               summary = excluded.summary",
+               summary = excluded.summary,
+               rdate = excluded.rdate",
         )
         .bind(&id)
         .bind(resource_id)
@@ -232,6 +261,7 @@ pub async fn sync_resource(
         .bind(&status)
         .bind(&transp)
         .bind(&summary)
+        .bind(rdate)
         .execute(pool)
         .await
         .map(|_| count += 1)
@@ -299,6 +329,17 @@ pub async fn sync_if_stale(pool: &SqlitePool, resource_ids: &[String]) {
 
 /// Resources attached to an event type (empty = feature unused).
 pub async fn resources_for_event_type(pool: &SqlitePool, event_type_id: &str) -> Vec<ResourceRef> {
+    try_resources_for_event_type(pool, event_type_id)
+        .await
+        .unwrap_or_default()
+}
+
+/// [`resources_for_event_type`], with an unreadable attachment list as an
+/// error rather than "no resources".
+async fn try_resources_for_event_type(
+    pool: &SqlitePool,
+    event_type_id: &str,
+) -> Result<Vec<ResourceRef>, sqlx::Error> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT r.id, r.name FROM resources r
          JOIN event_type_resources etr ON etr.resource_id = r.id
@@ -306,11 +347,11 @@ pub async fn resources_for_event_type(pool: &SqlitePool, event_type_id: &str) ->
     )
     .bind(event_type_id)
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-    rows.into_iter()
+    .await?;
+    Ok(rows
+        .into_iter()
         .map(|(id, name)| ResourceRef { id, name })
-        .collect()
+        .collect())
 }
 
 /// Busy intervals for one resource in `[window_start, window_end]`,
@@ -324,8 +365,31 @@ pub async fn busy_for_resource(
     host_tz: Tz,
     exclude_booking_id: Option<&str>,
 ) -> Vec<(NaiveDateTime, NaiveDateTime)> {
-    let end_compact = window_end.format("%Y%m%dT%H%M%S").to_string();
-    let start_compact = window_start.format("%Y%m%dT%H%M%S").to_string();
+    try_busy_for_resource(
+        pool,
+        resource_id,
+        window_start,
+        window_end,
+        host_tz,
+        exclude_booking_id,
+    )
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, %resource_id, "cannot read resource busy times; treating the window as busy");
+        vec![(window_start, window_end)]
+    })
+}
+
+/// [`busy_for_resource`], with any failing query as an error: what the
+/// booking-time [`check_and_pick`] uses.
+async fn try_busy_for_resource(
+    pool: &SqlitePool,
+    resource_id: &str,
+    window_start: NaiveDateTime,
+    window_end: NaiveDateTime,
+    host_tz: Tz,
+    exclude_booking_id: Option<&str>,
+) -> Result<Vec<(NaiveDateTime, NaiveDateTime)>, sqlx::Error> {
     let end_iso = window_end.format("%Y-%m-%dT%H:%M:%S").to_string();
     let start_iso = window_start.format("%Y-%m-%dT%H:%M:%S").to_string();
 
@@ -335,24 +399,26 @@ pub async fn busy_for_resource(
     // booking was cancelled (release may have failed) must not keep
     // blocking until someone cleans the remote calendar by hand.
     let exclude_id = exclude_booking_id.unwrap_or("");
+    // Feed events keep their own zone's wall clock while the window is
+    // host-local: two days of slack, as for the bookings below (#420).
     let events: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT start_at, end_at, timezone FROM resource_events
          WHERE resource_id = ?
-           AND (rrule IS NULL OR rrule = '')
+           AND (rrule IS NULL OR rrule = '') AND rdate = 0
            AND (status IS NULL OR status != 'CANCELLED')
            AND (transp IS NULL OR transp != 'TRANSPARENT')
            AND (? = '' OR uid NOT IN (SELECT uid FROM bookings WHERE id = ?))
            AND uid NOT IN (SELECT uid FROM bookings WHERE status IN ('cancelled', 'declined'))
-           AND start_at <= ? AND end_at >= ?",
+           AND start_at <= strftime('%Y%m%dT%H%M%S', ?, '+2 days')
+           AND end_at >= strftime('%Y%m%dT%H%M%S', ?, '-2 days')",
     )
     .bind(resource_id)
     .bind(exclude_id)
     .bind(exclude_id)
-    .bind(&end_compact)
-    .bind(&start_compact)
+    .bind(&end_iso)
+    .bind(&start_iso)
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .await?;
 
     let mut busy: Vec<(NaiveDateTime, NaiveDateTime)> = events
         .iter()
@@ -364,21 +430,21 @@ pub async fn busy_for_resource(
         .collect();
 
     let recurring: Vec<(String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT start_at, end_at, rrule, raw_ical, timezone FROM resource_events
+        "SELECT start_at, end_at, COALESCE(rrule, ''), raw_ical, timezone FROM resource_events
          WHERE resource_id = ?
            AND (status IS NULL OR status != 'CANCELLED')
            AND (transp IS NULL OR transp != 'TRANSPARENT')
            AND (? = '' OR uid NOT IN (SELECT uid FROM bookings WHERE id = ?))
            AND uid NOT IN (SELECT uid FROM bookings WHERE status IN ('cancelled', 'declined'))
-           AND rrule IS NOT NULL AND rrule != '' AND start_at <= ?",
+           AND ((rrule IS NOT NULL AND rrule != '') OR rdate = 1)
+           AND start_at <= strftime('%Y%m%dT%H%M%S', ?, '+2 days')",
     )
     .bind(resource_id)
     .bind(exclude_id)
     .bind(exclude_id)
-    .bind(&end_compact)
+    .bind(&end_iso)
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .await?;
 
     busy.extend(crate::web::expand_recurring_into_busy(
         &recurring,
@@ -391,14 +457,14 @@ pub async fn busy_for_resource(
     // in `all` mode every confirmed booking of an event type using this
     // resource blocks it.
     let bookings: Vec<(String, String)> = sqlx::query_as(
-        "SELECT b.start_at, b.end_at FROM bookings b
+        "SELECT CASE b.time_version WHEN 1 THEN b.start_at ELSE rtrim(b.start_at, 'Z') END AS start_at, CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END AS end_at FROM bookings b
          JOIN event_types et ON et.id = b.event_type_id
          WHERE b.status = 'confirmed'
            AND (b.assigned_resource_id = ?
                 OR (et.resource_scheduling_mode = 'all' AND EXISTS (
                       SELECT 1 FROM event_type_resources etr
                       WHERE etr.event_type_id = et.id AND etr.resource_id = ?)))
-           AND b.start_at <= ? AND b.end_at >= ?
+           AND b.start_at <= strftime('%Y-%m-%dT%H:%M:%S', ?, '+2 days') AND b.end_at >= strftime('%Y-%m-%dT%H:%M:%S', ?, '-2 days')
            AND (? = '' OR b.id != ?)",
     )
     .bind(resource_id)
@@ -408,15 +474,14 @@ pub async fn busy_for_resource(
     .bind(exclude_id)
     .bind(exclude_id)
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .await?;
     for (s, e) in &bookings {
-        if let (Some(start), Some(end)) = (parse_ical_datetime(s), parse_ical_datetime(e)) {
+        if let Some((start, end)) = crate::booking_time::busy_range(s, e, host_tz) {
             busy.push((start, end));
         }
     }
 
-    busy
+    Ok(busy)
 }
 
 /// Sort intervals and merge overlapping/adjacent ones.
@@ -488,7 +553,10 @@ pub fn merge_mode_busy(
 }
 
 /// Busy intervals that block slots of this event type, given its attached
-/// resources and mode. Empty when no resources are attached.
+/// resources and mode. Empty when no resources are attached. For slot
+/// grids: stale feeds are refreshed first, and a read that fails blocks
+/// (an unreadable attachment list blocks the whole window, as an unreadable
+/// resource does), never reads as free.
 pub async fn blocking_intervals_for_event_type(
     pool: &SqlitePool,
     event_type_id: &str,
@@ -497,7 +565,13 @@ pub async fn blocking_intervals_for_event_type(
     host_tz: Tz,
     exclude_booking_id: Option<&str>,
 ) -> Vec<(NaiveDateTime, NaiveDateTime)> {
-    let refs = resources_for_event_type(pool, event_type_id).await;
+    let refs = match try_resources_for_event_type(pool, event_type_id).await {
+        Ok(refs) => refs,
+        Err(error) => {
+            tracing::error!(%error, %event_type_id, "cannot read the event type's resources; treating the window as busy");
+            return vec![(window_start, window_end)];
+        }
+    };
     if refs.is_empty() {
         return Vec::new();
     }
@@ -528,9 +602,51 @@ pub async fn blocking_intervals_for_event_type(
     merge_mode_busy(&per_resource, &mode)
 }
 
+/// [`blocking_intervals_for_event_type`] for the submit-time slot check,
+/// which runs under [`booking_lock`]: reads the cached feed events only and
+/// never fetches a feed (the booking paths refresh feeds before taking the
+/// lock), and any failing read is an error.
+pub async fn try_cached_blocking_intervals_for_event_type(
+    pool: &SqlitePool,
+    event_type_id: &str,
+    window_start: NaiveDateTime,
+    window_end: NaiveDateTime,
+    host_tz: Tz,
+    exclude_booking_id: Option<&str>,
+) -> Result<Vec<(NaiveDateTime, NaiveDateTime)>, sqlx::Error> {
+    let refs = try_resources_for_event_type(pool, event_type_id).await?;
+    if refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mode: String =
+        sqlx::query_scalar("SELECT resource_scheduling_mode FROM event_types WHERE id = ?")
+            .bind(event_type_id)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or_else(|| "all".to_string());
+    let mut per_resource = Vec::with_capacity(refs.len());
+    for r in &refs {
+        per_resource.push(
+            try_busy_for_resource(
+                pool,
+                &r.id,
+                window_start,
+                window_end,
+                host_tz,
+                exclude_booking_id,
+            )
+            .await?,
+        );
+    }
+    Ok(merge_mode_busy(&per_resource, &mode))
+}
+
 /// Booking-time check: verify resource availability for `[start, end)` and,
 /// in round-robin mode, pick the free resource with the fewest upcoming
 /// assignments (stable tie-break by name via the resource listing order).
+/// A read that decides availability failing is an error, which the callers
+/// turn into a refusal: never a resource that looks free. Reads the cached
+/// feed events only (it runs under [`booking_lock`]).
 pub async fn check_and_pick(
     pool: &SqlitePool,
     event_type_id: &str,
@@ -538,33 +654,33 @@ pub async fn check_and_pick(
     end: NaiveDateTime,
     host_tz: Tz,
     exclude_booking_id: Option<&str>,
-) -> ResourceCheck {
-    let refs = resources_for_event_type(pool, event_type_id).await;
+) -> Result<ResourceCheck, sqlx::Error> {
+    let refs = try_resources_for_event_type(pool, event_type_id).await?;
     if refs.is_empty() {
-        return ResourceCheck::NoResources;
+        return Ok(ResourceCheck::NoResources);
     }
     let mode: String =
         sqlx::query_scalar("SELECT resource_scheduling_mode FROM event_types WHERE id = ?")
             .bind(event_type_id)
             .fetch_optional(pool)
-            .await
-            .unwrap_or(None)
+            .await?
             .unwrap_or_else(|| "all".to_string());
 
     let mut free: Vec<&ResourceRef> = Vec::new();
     for r in &refs {
-        let busy = busy_for_resource(pool, &r.id, start, end, host_tz, exclude_booking_id).await;
+        let busy =
+            try_busy_for_resource(pool, &r.id, start, end, host_tz, exclude_booking_id).await?;
         let overlaps = busy.iter().any(|(bs, be)| *bs < end && *be > start);
         if !overlaps {
             free.push(r);
         } else if mode != "round_robin" {
-            return ResourceCheck::Busy;
+            return Ok(ResourceCheck::Busy);
         }
     }
 
     if mode == "round_robin" {
         if free.is_empty() {
-            return ResourceCheck::Busy;
+            return Ok(ResourceCheck::Busy);
         }
         // Least-loaded pick: fewest upcoming confirmed assignments.
         let mut best: Option<(i64, &ResourceRef)> = None;
@@ -586,11 +702,11 @@ pub async fn check_and_pick(
                 best = Some((load, r));
             }
         }
-        ResourceCheck::Free {
+        Ok(ResourceCheck::Free {
             assigned: best.map(|(_, r)| r.id.clone()),
-        }
+        })
     } else {
-        ResourceCheck::Free { assigned: None }
+        Ok(ResourceCheck::Free { assigned: None })
     }
 }
 
@@ -724,6 +840,39 @@ mod tests {
         );
     }
 
+    /// A feed event in UTC blocks the slot it overlaps in the host's zone,
+    /// though its stored wall clock does not (#420).
+    #[tokio::test]
+    async fn busy_for_resource_reads_events_stored_in_another_timezone() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        use std::str::FromStr;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(
+                SqliteConnectOptions::from_str("sqlite::memory:")
+                    .unwrap()
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO resources (id, name, feed_url, last_synced_at)
+                 VALUES ('lab', 'Lab', 'https://feed.invalid/cal.ics', datetime('now'));
+             INSERT INTO resource_events (id, resource_id, uid, start_at, end_at, all_day, timezone)
+                 VALUES ('e', 'lab', 'uid-1', '20261214T090000', '20261214T093000', 0, 'UTC');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 09:00 UTC is 10:00 in Paris in December.
+        let (start, end) = (dt("2026-12-14T10:00"), dt("2026-12-14T10:30"));
+        let paris: Tz = "Europe/Paris".parse().unwrap();
+        let busy = busy_for_resource(&pool, "lab", start, end, paris, None).await;
+        assert_eq!(busy, vec![(start, end)]);
+    }
+
     #[test]
     fn derive_caldav_url_bluemind() {
         let feed = "https://mail.example.com/api/calendars/publish/calendar:6A8EB8E1-7FD8/x-calendar-public-abc";
@@ -742,5 +891,15 @@ mod tests {
             Some("Vates Demo Lab 1")
         );
         assert_eq!(feed_calendar_name("BEGIN:VCALENDAR\r\n"), None);
+    }
+
+    /// #267: a name past 75 octets arrives folded and must be read whole.
+    #[test]
+    fn feed_calendar_name_unfolds_a_long_name() {
+        let body = "BEGIN:VCALENDAR\r\nX-WR-CALNAME:Vates Demo Lab 1, second floor, the room \r\n with the big screen\r\nEND:VCALENDAR\r\n";
+        assert_eq!(
+            feed_calendar_name(body).as_deref(),
+            Some("Vates Demo Lab 1, second floor, the room with the big screen")
+        );
     }
 }

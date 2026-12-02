@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Sobre — Agendas.pt{% endblock %}
+{% block title %}{{ t("footer-about") }}, Agendas.pt{% endblock %}
 {% block content %}
 <style>
   .about-card { max-width: 640px; margin: 1rem auto; }
@@ -34,7 +34,7 @@
   <p>Pour commencer, contactez-nous : <a href="mailto:support@sooma.com">support@sooma.com</a></p>
   <h2>Code source ouvert et licence</h2>
   <p>Le service de réservation est construit sur une plateforme de planification open-source indépendante créée par Olivier Lambert, et est distribué sous la <strong>GNU Affero General Public License v3 (AGPL-3.0)</strong>. Le code source complet de ce service est disponible à l'adresse : <a href="https://github.com/Sooma-com/agendas.pt" target="_blank" rel="noopener">github.com/Sooma-com/agendas.pt</a></p>
-  {% elif lang == 'de' %}
+  {% elif lang in ["de", "de-formal"] %}
   <span class="about-badge">Neu</span>
   <h1>Kostenlose Terminbuchung für Sooma-Kunden</h1>
   <p>Die Terminbuchungslösung steht allen Kunden des <a href="https://sooma.com" target="_blank" rel="noopener">E-Mail-Dienstes von Sooma</a> kostenlos und aus Kulanz zur Verfügung. Dieses Angebot gilt, solange der Dienst kein definiertes kommerzielles Angebot hat.</p>
@@ -59,7 +59,7 @@
   <h2>Open source &amp; licence</h2>
   <p>The booking service is built on an independent open-source scheduling platform created by Olivier Lambert, and is distributed under the <strong>GNU Affero General Public License v3 (AGPL-3.0)</strong>. The complete source code of this service is available at: <a href="https://github.com/Sooma-com/agendas.pt" target="_blank" rel="noopener">github.com/Sooma-com/agendas.pt</a></p>
   {% endif %}
-  <p style="margin-top: 1.5rem;"><a href="/" onclick="if (history.length > 1) { history.back(); return false; }">&larr; {% if lang == 'pt' %}Voltar{% elif lang == 'es' %}Volver{% elif lang == 'fr' %}Retour{% elif lang == 'de' %}Zurück{% elif lang == 'it' %}Indietro{% else %}Back{% endif %}</a></p>
+  <p style="margin-top: 1.5rem;"><a href="/" onclick="if (history.length > 1) { history.back(); return false; }">&larr; {% if lang == 'pt' %}Voltar{% elif lang == 'es' %}Volver{% elif lang == 'fr' %}Retour{% elif lang in ["de", "de-formal"] %}Zurück{% elif lang == 'it' %}Indietro{% else %}Back{% endif %}</a></p>
   <p class="about-copyright">&copy; 2026 <a href="https://sooma.com" target="_blank" rel="noopener" style="color: inherit;">Sooma.com</a></p>
 </div>
 {% endblock %}

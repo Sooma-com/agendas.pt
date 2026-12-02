@@ -1,151 +1,54 @@
 {% extends "base.html" %}
-{% block title %}{{ team_name }} — Agendas.pt{% endblock %}
+{% block title %}{{ team_name }}, Agendas.pt{% endblock %}
+{% block head %}{% include "partials/landing_head.html" %}{% endblock %}
 {% block content %}
-<style>
-  .host-bio a { color: #fff; text-decoration: underline; text-underline-offset: 2px; }
-  .host-bio a:hover { opacity: 0.8; }
-  .host-bio code { background: rgba(255,255,255,0.15); padding: 0.1em 0.3em; border-radius: 3px; font-size: 0.85em; }
-  .description-clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-  .bio-toggle { background: none; border: none; padding: 0; margin: 0; color: #fff; font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; white-space: nowrap; }
-  .bio-toggle:hover { opacity: 0.85; }
-  .et-card { transition: transform 0.15s ease, box-shadow 0.15s ease; }
-  .et-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-lg); }
-  .et-card:hover .et-arrow { transform: translateX(4px); }
-  .member-link:hover .member-name { color: var(--accent); text-decoration: underline; }
-</style>
-<div class="logo">{% if company_link %}<a href="{{ company_link }}" target="_blank" rel="noopener noreferrer">{% endif %}<img src="/logo" alt="" onerror="this.closest('.logo').style.display='none'">{% if company_link %}</a>{% endif %}</div>
-
-<div class="card" style="overflow: hidden; padding: 0;">
-  <div style="background: linear-gradient(135deg, var(--accent) 0%, var(--accent-hover) 100%); padding: 2rem 2rem 1.5rem; color: #fff;">
-    <div style="display: flex; align-items: center; gap: 1rem; margin-bottom: 0.5rem;">
-      <div style="width: 48px; height: 48px; border-radius: 50%; background: rgba(255,255,255,0.2); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 600; font-size: 1rem; flex-shrink: 0; overflow: hidden; border: 2px solid rgba(255,255,255,0.3);">
-        {% if team_has_avatar %}
-          <img src="/team-avatar/{{ team_id }}" alt="" style="width: 100%; height: 100%; object-fit: cover;" onerror="this.parentElement.textContent='{{ team_initials }}'">
-        {% else %}
-          {{ team_initials }}
-        {% endif %}
-      </div>
-      <div>
-        <h1 style="margin-bottom: 0; color: #fff;">{{ team_name }}</h1>
-      </div>
-    </div>
-    {% if team_description %}<div class="host-bio" style="color: rgba(255,255,255,0.85); font-size: 0.9rem; margin-top: 0.5rem;"><div id="team-bio">{{ team_description|safe }}</div></div>{% endif %}
-    {% if members %}
-    <div style="display: flex; align-items: center; margin-top: 1rem;">
-      {% for m in members %}{% if loop.index <= 5 %}
-      {% if m.username %}<a href="/{{ m.username }}"{% else %}<div{% endif %} title="{{ m.name }}" style="width: 32px; height: 32px; border-radius: 50%; background: {{ m.color }}; color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 600; font-size: 0.64rem; flex-shrink: 0; overflow: hidden; border: 2px solid rgba(255,255,255,0.65); text-decoration: none; position: relative; z-index: {{ 20 - loop.index0 }}; margin-left: {% if loop.index > 1 %}-10px{% else %}0{% endif %};">
-        {% if m.has_avatar %}
-          <img src="/avatar/{{ m.id }}" alt="" style="width: 100%; height: 100%; object-fit: cover;" onerror="this.parentElement.textContent='{{ m.initials }}'">
-        {% else %}
-          {{ m.initials }}
-        {% endif %}
-      {% if m.username %}</a>{% else %}</div>{% endif %}
-      {% endif %}{% endfor %}
-      {# Decorative illustrated placeholder teammates (no real people) overlapping to the right, to hint at a larger team. Dropped once the team has 4+ real members. #}
-      {% if members | length < 4 %}
-      <span aria-hidden="true" style="display: inline-flex; align-items: center; margin-left: -10px;"><span style="position: relative; z-index: 3; width:32px;height:32px;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:#5664c0;color:#fff;font-weight:700;font-size:0.62rem;border:2px solid rgba(255,255,255,0.65);box-shadow:0 1px 3px rgba(0,0,0,0.2);margin-left:0;">SF</span><span style="position: relative; z-index: 2; width:32px;height:32px;border-radius:50%;flex-shrink:0;overflow:hidden;border:2px solid rgba(255,255,255,0.65);box-shadow:0 1px 3px rgba(0,0,0,0.2);margin-left:-10px;"><img src="data:image/jpeg;base64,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" alt="" style="width:100%;height:100%;object-fit:cover;display:block;"></span><span style="position: relative; z-index: 1; width:32px;height:32px;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:#c98a2e;color:#fff;font-weight:700;font-size:0.62rem;border:2px solid rgba(255,255,255,0.65);box-shadow:0 1px 3px rgba(0,0,0,0.2);margin-left:-10px;">ML</span></span>
+{% set invite_q = ("?invite=" ~ (invite_token | urlencode)) if (invite_token is defined and invite_token) else "" %}
+<section class="lp-top">
+  {% include "partials/public_logo.html" %}
+  {%- set has_practical = hours or based_in or speaks %}
+  <header class="lp-card{% if has_practical %} has-practical{% endif %}">
+    <div class="lp-face lp-face-team" data-face="{{ team_name }}">
+      {% if team_has_avatar %}
+        <img src="/team-avatar/{{ team_id }}" alt="" data-initials="{{ team_initials }}" onerror="this.parentElement.textContent=this.dataset.initials">
+      {% else %}
+        {{ team_initials }}
       {% endif %}
     </div>
-    {% endif %}
-  </div>
-  <div style="padding: 1.25rem 2rem 1.5rem;">
-    {% if other_teams %}
-    <div style="font-size: 0.875rem; color: var(--text-secondary); line-height: 1.55;">
-      {{ t("team-switch-prefix") }} <strong style="color: var(--text);">{{ team_name }}</strong>{{ t("team-switch-mid") }} {% for o in other_teams %}<a href="/team/{{ o.slug }}" style="color: var(--accent); text-decoration: none; font-weight: 600;">{{ o.name }}</a>{% if not loop.last %}{% if loop.revindex == 2 %} {{ t("team-switch-or") }} {% else %}, {% endif %}{% endif %}{% endfor %}.
-    </div>
-    {% endif %}
-  </div>
-</div>
-
-{% if event_types %}
-  <p class="subtitle" style="margin: 0.5rem 0.25rem 0.75rem;">{{ t("profile-pick-event-type-invite") }}</p>
-  {% for et in event_types %}
-  <a href="/team/{{ team_slug }}/{{ et.slug }}{% if invite_token is defined and invite_token %}?invite={{ invite_token }}{% endif %}" data-calrs-sync class="card et-card" style="display: block; text-decoration: none; color: inherit; border-left: 3px solid var(--accent); padding-left: 1.75rem;">
-    <div style="display: flex; justify-content: space-between; align-items: center;">
-      <div>
-        <strong>{{ et.title }}</strong>
-        <span style="color: var(--text-muted); font-size: 0.85rem;">&middot; {{ et.duration_min }}min</span>
-        {% if et.visibility != 'public' %}
-        <span style="margin-left: 0.5rem; font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; padding: 0.1rem 0.45rem; border-radius: 999px; background: var(--surface); color: var(--text-muted); border: 1px solid var(--border);">{{ et.visibility }}</span>
-        {% endif %}
-        {% if et.description %}
-        <p class="description-clamp" style="color: var(--text-secondary); font-size: 0.875rem; margin-top: 0.25rem; margin-bottom: 0;">{{ et.description|safe }}</p>
+    <div class="lp-id">
+      <h1 class="lp-name">{{ team_name }}</h1>
+      {% if team_description or members %}
+      <div class="lp-more">
+        {% if team_description %}<div class="lp-bio">{{ team_description|safe }}</div>{% endif %}
+        {% if members %}
+        <ul class="lp-members">
+          {% for m in members %}
+          <li class="lp-member" title="{{ m.name }}">
+            {#- Agendas.pt: a member with a public page links to it. -#}
+            {% if m.username %}<a class="lp-member-link" href="/{{ m.username }}">{% endif %}
+            <span class="lp-face" data-face="{{ m.name }}">{% if m.has_avatar %}<img src="/avatar/{{ m.id }}" alt="" data-initials="{{ m.initials }}" onerror="this.parentElement.textContent=this.dataset.initials">{% else %}{{ m.initials }}{% endif %}</span>
+            <span class="lp-member-name">{{ m.first_name if m.first_name is defined and m.first_name else m.name }}</span>
+            {% if m.username %}</a>{% endif %}
+          </li>
+          {% endfor %}
+          {% if members_total > members|length %}
+          <li class="lp-member lp-member-more" title="{{ t('teams-member-count', count=members_total) }}">
+            <span class="lp-face">+{{ members_total - members|length }}</span>
+          </li>
+          {% endif %}
+        </ul>
         {% endif %}
       </div>
-      <span class="et-arrow" style="color: var(--accent); font-size: 1.25rem; transition: transform 0.15s ease;">&rarr;</span>
+      {% endif %}
     </div>
-  </a>
-  {% endfor %}
-{% else %}
-  <div class="card">
-    <div class="empty">
-      <div class="empty-icon">&#128197;</div>
-      <div class="empty-text">{{ t("profile-no-event-type") }}</div>
-    </div>
-  </div>
-{% endif %}
-<script>
-(function () {
-  var bio = document.getElementById('team-bio');
-  if (!bio) return;
-  var more = '{{ t("bio-more") }}';
-  var less = '{{ t("bio-less") }}';
-  var fullHTML = bio.innerHTML;
-  var fullText = (bio.textContent || '').replace(/\s+/g, ' ').trim();
-  var MAXLINES = 3;
+    {% if has_practical %}{% include "partials/landing_about.html" %}{% endif %}
+  </header>
+  {% if other_teams %}
+  {#- Agendas.pt: the instance's other public teams, one line under the card. -#}
+  <p class="lp-other-teams">{{ t("team-switch-prefix") }} <strong>{{ team_name }}</strong>{{ t("team-switch-mid") }} {% for o in other_teams %}<a href="/team/{{ o.slug }}">{{ o.name }}</a>{% if not loop.last %}{% if loop.revindex == 2 %} {{ t("team-switch-or") }} {% else %}, {% endif %}{% endif %}{% endfor %}.</p>
+  {% endif %}
+</section>
 
-  function maxHeight() {
-    var cs = getComputedStyle(bio);
-    var lh = parseFloat(cs.lineHeight);
-    if (!lh || isNaN(lh)) lh = parseFloat(cs.fontSize) * 1.4;
-    return lh * MAXLINES + 1;
-  }
-  function makeBtn(label, handler) {
-    var b = document.createElement('button');
-    b.type = 'button'; b.className = 'bio-toggle'; b.textContent = label;
-    b.addEventListener('click', handler);
-    return b;
-  }
-  function expand() {
-    bio.innerHTML = fullHTML;
-    bio.appendChild(document.createTextNode(' '));
-    bio.appendChild(makeBtn(less, collapse));
-  }
-  function renderCollapsed(n) {
-    bio.textContent = fullText.slice(0, n).replace(/\s+\S*$/, '').replace(/[\s.,;:]+$/, '');
-    bio.appendChild(document.createTextNode('… '));
-    bio.appendChild(makeBtn(more, expand));
-  }
-  function collapse() {
-    bio.innerHTML = fullHTML;
-    var mh = maxHeight();
-    if (bio.scrollHeight <= mh) return; // fits in 3 lines, no toggle
-    var lo = 0, hi = fullText.length, best = 0;
-    while (lo <= hi) {
-      var mid = (lo + hi) >> 1;
-      renderCollapsed(mid);
-      if (bio.scrollHeight <= mh) { best = mid; lo = mid + 1; } else { hi = mid - 1; }
-    }
-    renderCollapsed(best);
-  }
-  collapse();
-  // Re-clamp once web fonts finish loading: the first pass can measure with
-  // fallback-font metrics and overflow onto a 4th line. Skip if the visitor
-  // has already expanded it.
-  if (document.fonts && document.fonts.ready) {
-    document.fonts.ready.then(function () {
-      var btn = bio.querySelector('.bio-toggle');
-      if (!btn || btn.textContent === more) collapse();
-    });
-  }
-  var t;
-  window.addEventListener('resize', function () {
-    clearTimeout(t);
-    t = setTimeout(function () {
-      var btn = bio.querySelector('.bio-toggle');
-      if (btn && btn.textContent === more) collapse();
-    }, 150);
-  });
-})();
-</script>
+{% with href_kind = "team", href_owner = team_slug, href_tail = invite_q, empty_text = t("team-profile-empty") %}{% include "partials/landing_list.html" %}{% endwith %}
+{% include "partials/landing_script.html" %}
 {% endblock %}
+{% block footer %}<div class="lp-foot">{{ t("footer-powered-by") }} <a href="https://sooma.com" target="_blank" rel="noopener">Sooma Labs</a> · <a href="/about">{{ t("footer-about") }}</a></div>{% endblock %}

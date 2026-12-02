@@ -30,6 +30,9 @@
 //! [`crate::providers::CalendarProvider`].
 
 pub mod autodiscover;
+#[cfg(test)]
+mod fixtures;
+pub mod global;
 pub mod ical;
 pub mod operations;
 pub mod parse;
@@ -44,10 +47,18 @@ use crate::providers::{CalendarProvider, DeltaResult, RawEvent, RemoteCalendar};
 /// EWS-backed calendar provider. Constructed from the SOAP endpoint URL plus
 /// credentials. Designed to be cheap to clone — no HTTP client cached on the
 /// instance because each request rebuilds one with the appropriate timeout.
+///
+/// When `impersonate_email` is `Some`, every SOAP envelope carries a
+/// `t:ExchangeImpersonation` header so requests execute as that mailbox. The
+/// authenticating `username` must be a service account holding the
+/// `ApplicationImpersonation` RBAC role. This powers the admin-controlled
+/// "Global EWS" mode where a single service account fronts every user's
+/// calendar without users entering any credentials themselves.
 pub struct EwsProvider {
     endpoint: String,
     username: String,
-    password: String,
+    password: zeroize::Zeroizing<String>,
+    impersonate_email: Option<String>,
 }
 
 impl EwsProvider {
@@ -55,8 +66,29 @@ impl EwsProvider {
         Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             username: username.to_string(),
-            password: password.to_string(),
+            password: zeroize::Zeroizing::new(password.to_string()),
+            impersonate_email: None,
         }
+    }
+
+    /// Build a provider that impersonates `mailbox_email`. The connecting
+    /// account must hold the `ApplicationImpersonation` RBAC role on Exchange.
+    pub fn with_impersonation(
+        endpoint: &str,
+        username: &str,
+        password: &str,
+        mailbox_email: &str,
+    ) -> Self {
+        Self {
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            username: username.to_string(),
+            password: zeroize::Zeroizing::new(password.to_string()),
+            impersonate_email: Some(mailbox_email.to_string()),
+        }
+    }
+
+    fn impersonate(&self) -> Option<&str> {
+        self.impersonate_email.as_deref()
     }
 
     /// Validate the URL the same way the CalDAV path does (HTTPS only,
@@ -67,16 +99,53 @@ impl EwsProvider {
     }
 }
 
+/// The EWS error codes that mean the folder is gone or does not take writes
+/// from this account (#47): a retry gets the same answer.
+const PERMANENT_WRITE_FAULTS: [&str; 2] = ["ErrorAccessDenied", "ErrorFolderNotFound"];
+
+/// The fault code of an EWS write error when a retry will not change it.
+pub(crate) fn permanent_write_fault(message: &str) -> Option<&'static str> {
+    let fault = message.strip_prefix(soap::SOAP_FAULT_PREFIX)?;
+    PERMANENT_WRITE_FAULTS
+        .into_iter()
+        .find(|code| fault.starts_with(code))
+}
+
+/// Mark an EWS write error as a permanent refusal when it is one.
+fn permanent_if_refused(e: anyhow::Error) -> anyhow::Error {
+    match permanent_write_fault(&e.root_cause().to_string()) {
+        Some(code) => anyhow::Error::new(crate::providers::PermanentRefusal {
+            summary: code.to_string(),
+            message: format!("{e:#}"),
+        }),
+        None => e,
+    }
+}
+
 #[async_trait]
 impl CalendarProvider for EwsProvider {
+    fn impersonated_mailbox(&self) -> Option<&str> {
+        self.impersonate()
+    }
+
     async fn check_connection(&self) -> Result<bool> {
-        operations::check_connection(&self.endpoint, &self.username, &self.password).await
+        operations::check_connection(
+            &self.endpoint,
+            &self.username,
+            &self.password,
+            self.impersonate(),
+        )
+        .await
     }
 
     async fn list_calendars(&self) -> Result<Vec<RemoteCalendar>> {
-        let folders =
-            operations::list_calendar_folders(&self.endpoint, &self.username, &self.password)
-                .await?;
+        let folders = operations::list_calendar_folders(
+            &self.endpoint,
+            &self.username,
+            &self.password,
+            self.impersonate(),
+        )
+        .await?;
         Ok(folders
             .into_iter()
             .map(|f| RemoteCalendar {
@@ -85,14 +154,21 @@ impl CalendarProvider for EwsProvider {
                 color: None,
                 change_marker: f.change_key,
                 sync_state: None,
+                read_only: false,
+                shared: false,
             })
             .collect())
     }
 
     async fn fetch_events(&self, calendar_id: &str) -> Result<Vec<RawEvent>> {
-        let items =
-            operations::list_items(&self.endpoint, &self.username, &self.password, calendar_id)
-                .await?;
+        let items = operations::list_items(
+            &self.endpoint,
+            &self.username,
+            &self.password,
+            calendar_id,
+            self.impersonate(),
+        )
+        .await?;
         Ok(synth_raw_events(items))
     }
 
@@ -106,14 +182,15 @@ impl CalendarProvider for EwsProvider {
         // The 2-year window matches what the slot picker exposes — anything
         // beyond that is going to be replaced by a fresh sync long before it
         // becomes relevant.
-        let end_utc = upper_bound_iso(since_utc);
-        let items = operations::list_items_in_window(
+        let (start, end) = calendar_view_window(since_utc);
+        let items = operations::list_all_items_in_window(
             &self.endpoint,
             &self.username,
             &self.password,
             calendar_id,
-            since_utc,
-            &end_utc,
+            start,
+            end,
+            self.impersonate(),
         )
         .await?;
         Ok(synth_raw_events(items))
@@ -139,6 +216,7 @@ impl CalendarProvider for EwsProvider {
             &self.password,
             calendar_id,
             sync_state,
+            self.impersonate(),
         )
         .await?;
 
@@ -152,7 +230,14 @@ impl CalendarProvider for EwsProvider {
         let mime_pairs = if ids.is_empty() {
             Vec::new()
         } else {
-            operations::get_items_mime(&self.endpoint, &self.username, &self.password, &ids).await?
+            operations::get_items_mime(
+                &self.endpoint,
+                &self.username,
+                &self.password,
+                &ids,
+                self.impersonate(),
+            )
+            .await?
         };
         // Index MIME by ItemId so the order matches.
         let mut mime_by_id: HashMap<String, String> = mime_pairs.into_iter().collect();
@@ -189,13 +274,19 @@ impl CalendarProvider for EwsProvider {
             &self.password,
             calendar_id,
             uid,
+            self.impersonate(),
         )
         .await
         .unwrap_or_default();
         for item_id in &existing {
-            if let Err(e) =
-                operations::delete_item(&self.endpoint, &self.username, &self.password, item_id)
-                    .await
+            if let Err(e) = operations::delete_item(
+                &self.endpoint,
+                &self.username,
+                &self.password,
+                item_id,
+                self.impersonate(),
+            )
+            .await
             {
                 tracing::warn!(uid = %uid, error = %e, "EWS could not delete prior copy before re-create; continuing");
             }
@@ -206,8 +297,10 @@ impl CalendarProvider for EwsProvider {
             &self.password,
             calendar_id,
             ics,
+            self.impersonate(),
         )
-        .await?;
+        .await
+        .map_err(permanent_if_refused)?;
         Ok(())
     }
 
@@ -218,13 +311,46 @@ impl CalendarProvider for EwsProvider {
             &self.password,
             calendar_id,
             uid,
+            self.impersonate(),
         )
         .await?;
         for item_id in &existing {
-            operations::delete_item(&self.endpoint, &self.username, &self.password, item_id)
-                .await?;
+            operations::delete_item(
+                &self.endpoint,
+                &self.username,
+                &self.password,
+                item_id,
+                self.impersonate(),
+            )
+            .await?;
         }
         Ok(())
+    }
+
+    async fn default_calendar(&self) -> Result<Option<String>> {
+        operations::default_calendar_folder_id(
+            &self.endpoint,
+            &self.username,
+            &self.password,
+            self.impersonate(),
+        )
+        .await
+    }
+
+    async fn event_exists(&self, calendar_id: &str, uid: &str) -> Result<bool> {
+        // Same lookup `put_event` and `delete_event` use to find a prior
+        // copy, so a write it cannot see here would also be invisible to a
+        // later cancellation.
+        let found = operations::find_items_by_uid(
+            &self.endpoint,
+            &self.username,
+            &self.password,
+            calendar_id,
+            uid,
+            self.impersonate(),
+        )
+        .await?;
+        Ok(!found.is_empty())
     }
 }
 
@@ -250,19 +376,21 @@ fn synth_raw_events(items: Vec<parse::EwsCalendarItem>) -> Vec<RawEvent> {
     out
 }
 
-/// Compute a far-enough upper bound for `CalendarView`. The input is the
-/// caller's `since_utc` ISO 8601 string; we add roughly two years (the
-/// horizon over which calrs ever needs free/busy data) and reformat as
-/// RFC 3339 UTC. Anything we cannot parse falls back to "now + 2y".
-fn upper_bound_iso(since_utc: &str) -> String {
+/// Width of the sync's `CalendarView` window, from its start.
+pub(crate) const SYNC_WINDOW_DAYS: i64 = 730;
+
+/// The `CalendarView` window for a sync from `since_utc`: from there to
+/// roughly two years later (the horizon over which calrs ever needs
+/// free/busy data). An unparseable `since_utc` starts the window now.
+fn calendar_view_window(
+    since_utc: &str,
+) -> (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) {
     use chrono::{DateTime, Duration, Utc};
 
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(since_utc) {
-        return (parsed + Duration::days(730))
-            .with_timezone(&Utc)
-            .to_rfc3339();
-    }
-    (Utc::now() + Duration::days(730)).to_rfc3339()
+    let start = DateTime::parse_from_rfc3339(since_utc)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    (start, start + Duration::days(SYNC_WINDOW_DAYS))
 }
 
 #[cfg(test)]
@@ -270,17 +398,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upper_bound_extends_two_years() {
-        let bound = upper_bound_iso("2026-05-06T00:00:00Z");
-        // The result must be ~2 years after the input — basic sanity that the math works.
-        assert!(bound.starts_with("2028-"));
+    fn calendar_view_window_extends_two_years() {
+        let (start, end) = calendar_view_window("2026-05-06T00:00:00Z");
+        assert_eq!(start.to_rfc3339(), "2026-05-06T00:00:00+00:00");
+        assert_eq!(end.to_rfc3339(), "2028-05-05T00:00:00+00:00");
     }
 
     #[test]
-    fn upper_bound_falls_back_for_garbage_input() {
-        let bound = upper_bound_iso("not-a-date");
-        // Must still be parseable as RFC 3339.
-        assert!(chrono::DateTime::parse_from_rfc3339(&bound).is_ok());
+    fn calendar_view_window_falls_back_for_garbage_input() {
+        let (start, end) = calendar_view_window("not-a-date");
+        assert!((chrono::Utc::now() - start).num_seconds().abs() < 60);
+        assert_eq!(end - start, chrono::Duration::days(730));
     }
 
     #[test]
