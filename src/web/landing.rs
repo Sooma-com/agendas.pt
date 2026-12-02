@@ -126,10 +126,12 @@ pub(super) fn group_by_section<T>(
     groups
 }
 
-/// The SQL order of a page: placed types by position, then the others in
-/// creation order (how every page read before positions existed).
+/// The SQL order of a page: placed types by position, then the others from
+/// the shortest to the longest, in creation order for equal lengths.
+/// Agendas.pt: upstream orders the unplaced ones by creation only, which
+/// leaves types created together (same `created_at`) in id order.
 pub(super) const PAGE_ORDER: &str =
-    "(et.page_position IS NULL), et.page_position, et.created_at, et.id";
+    "(et.page_position IS NULL), et.page_position, et.duration_min, et.created_at, et.id";
 
 /// What the arrange page moves, one step up or down.
 #[derive(Debug, Clone, PartialEq)]
