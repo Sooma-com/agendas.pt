@@ -231,8 +231,63 @@ Limitações conhecidas:
 - Um utilizador alemão não consegue escolher `de-formal` para o painel: o seletor do fork só
   tem os seis idiomas de conteúdo. As páginas públicas seguem `german_formal`.
 - `auth::generate_missing_usernames` (upstream) pode gerar um nome reservado (p. ex. `about`)
-  a partir de um email; só o formulário das definições o recusa.
+  a partir de um email; só o formulário das definições o recusa. Um nome reservado responde
+  404 nas rotas de utilizador, nunca mostra a página de outra coisa.
+- O título do tipo de evento aparece no idioma do convidado nas páginas, na confirmação, no
+  `.ics` ("Adicionar ao calendário"), nos emails da marcação, do cancelamento e do
+  reagendamento pelo convidado (como no fork). Os lembretes, as expirações e os emails
+  disparados pelo anfitrião continuam com o título base, como no fork.
+- `scripts/check-migrations.sh` falha neste PR (contra `origin/main` porque renomeia
+  migrations lançadas; contra `v2.0.0` porque `20260901…` é anterior à migration mais recente
+  do upstream). É o que se pretende: a ordem diferente entre uma base nova (migrations do fork
+  depois da `081`) e a produção (antes da `062`) foi verificada pelo teste de upgrade, que
+  compara o esquema completo e dá igual. O job de CI `check-migrations` vai falhar neste PR.
 
 ## 6. Checklist da Fase 3
 
-(preenchida na Fase 3)
+Automático:
+
+- [x] `cargo fmt --check`
+- [x] `cargo clippy --all-targets -- -D warnings`
+- [x] `cargo test`: 2504 passaram, 0 falharam, 2 ignorados (os do upstream). Nota: no sandbox
+  não há DNS; 11 testes do upstream que resolvem `example.com` (EWS e fontes) só passaram com
+  `example.com` no `/etc/hosts`. Não têm a ver com o merge.
+- [x] `python3 scripts/check-pt-pt.py`: 2098 chaves, completo e pt-PT.
+- [ ] `scripts/check-tzdata.sh`: não correu, o sandbox não chega a `data.iana.org` (403).
+  Os dados vêm do upstream (`vendor/chrono-tz/tz/version`); o workflow `tzdata.yml` verifica.
+- [x] Testes de migração em Rust (`src/db.rs`): histórico de produção e do `main`, nomes,
+  esquema e dados; base do upstream intacta; idempotência.
+- [x] **Teste real com binários**: base criada pelo binário de produção `1.15.0 (0a5bea2)` e
+  pelo do `main` `1.17.1 (87cb2a69)`, com dados em todas as tabelas do fork (utilizador com
+  idiomas ativos e bio traduzida, tipo de evento com tradução e a seguir o horário, equipa
+  com tradução, recurso, marcação atribuída). O binário novo arranca duas vezes sobre cada
+  uma: 68 → 120 e 70 → 120 migrations, nomes iguais aos de uma base nova, esquema (colunas,
+  índices, triggers, vistas) igual, dados intactos, log `fork migration renamed in
+  _migrations` para cada nome antigo.
+
+Manual (Chromium, instância local com o binário novo):
+
+- [x] F1 perfil em `/ana`, `/u/ana` → `/ana`; nomes reservados → 404
+- [x] F2 barra final (`/ana/` → 308; em produção o `NormalizePath` trata antes)
+- [x] F3 `/about` em PT e EN
+- [x] F4 favicons (`/favicon.ico`, PNG, manifest nos links)
+- [x] F5/F6/F7 seletor de idioma, `?lang=en` grava o cookie e muda o título para EN
+- [x] F8/F10 definições: idioma predefinido e idiomas adicionais gravados; seletor de idioma
+  das páginas públicas escondido
+- [x] F9 formulário do tipo de evento com separadores PT/EN; tradução EN gravada
+- [x] F11 página da equipa com nome PT e EN
+- [x] F14 tipo de evento novo a seguir o horário predefinido; slots gerados pelo horário do
+  utilizador
+- [x] F15 `.ics` em hora local do anfitrião (testes unitários; UTC mantém-se para anfitriões
+  em UTC)
+- [x] F16 formulário de fonte sem URL
+- [x] F17 abre no primeiro mês/semana com horas (código portado; não testado com um mês vazio)
+- [x] F20 marcação atribuída visível ao membro (teste)
+- [x] F21–F24 marca, acento, títulos, rodapé "Sooma Labs · Sobre"
+- [x] Marcação de teste em EN: gravada com `language = en`, página de confirmação, `.ics` com
+  o título EN
+- [ ] Emails reais e SMS: sem SMTP nem gateway no sandbox; cobertos pelos testes de emails.
+- [ ] Recursos: só pelos testes automáticos (não há feed ICS acessível).
+- Logótipo: numa instância sem `logo.png` a barra lateral mostra uma imagem partida (a
+  produção tem o logótipo carregado).
+
