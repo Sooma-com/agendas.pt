@@ -254,7 +254,7 @@ Automático:
 
 - [x] `cargo fmt --check`
 - [x] `cargo clippy --all-targets -- -D warnings`
-- [x] `cargo test`: 2504 passaram, 0 falharam, 2 ignorados (os do upstream). Nota: no sandbox
+- [x] `cargo test`: 2505 passaram, 0 falharam, 2 ignorados (os do upstream). Nota: no sandbox
   não há DNS; 11 testes do upstream que resolvem `example.com` (EWS e fontes) só passaram com
   `example.com` no `/etc/hosts`. Não têm a ver com o merge.
 - [x] `python3 scripts/check-pt-pt.py`: 2098 chaves, completo e pt-PT.
