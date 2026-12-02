@@ -209,8 +209,10 @@ Sem resposta às perguntas, segui as propostas da §2:
 - D3/P1: ES, FR, IT e DE usam os ficheiros do upstream (completos). **ES e IT perdem o
   registo formal** do fork (voltam a tú/tu). DE: `de` informal mais `de-formal`; a ativar
   `german_formal` na produção para manter o "Sie". PT: pt-PT completo, traduzido por mim
-  (1105 chaves novas ou alteradas), verificado por `scripts/check-pt-pt.py`. `nl`, `ru`,
-  `pl`, `et` removidos.
+  (1105 chaves novas ou alteradas), verificado por `scripts/check-pt-pt.py`. `ru`, `pl`,
+  `et` removidos. `nl` foi removido no merge e reposto depois (2026-12-02): ficheiro do
+  upstream com a marca Agendas.pt e as 19 chaves do fork traduzidas; também é idioma de
+  conteúdo (separador NL nos formulários).
 - D5: os avatares fictícios de preenchimento **não** foram reaplicados.
 - D8: `/u/{*rest}` → 308 para a raiz.
 

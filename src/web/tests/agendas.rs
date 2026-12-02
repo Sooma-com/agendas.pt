@@ -100,6 +100,28 @@ async fn about_page_follows_the_visitor() {
 }
 
 #[tokio::test]
+async fn dutch_is_offered_for_pages_and_content() {
+    let (app, pool, _session, _et_id) = setup_test_app().await;
+    let body = body_string(
+        app.clone()
+            .oneshot(get_with_language("/about", "nl-NL,nl;q=0.9"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(body.contains("Gratis afspraken plannen"), "{body}");
+    assert!(body.contains("<html lang=\"nl\""), "{}", &body[..200]);
+    sqlx::query(
+        "UPDATE users SET language = 'pt', active_languages = 'nl' WHERE username = 'testuser'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let page = body_string(app.oneshot(get("/testuser")).await.unwrap()).await;
+    assert!(page.contains("Nederlands"), "the switcher offers Dutch");
+}
+
+#[tokio::test]
 async fn event_type_title_follows_the_visitor_language() {
     let (app, pool, _session, et_id) = setup_test_app().await;
     sqlx::query("UPDATE event_types SET default_lang = 'pt', title = 'Reunião' WHERE id = ?")
@@ -292,4 +314,57 @@ async fn reminders_use_the_title_in_the_booking_language() {
     assert_eq!(title_for("pt@example.com"), "Reunião");
     // No French translation: the base title.
     assert_eq!(title_for("fr@example.com"), "Reunião");
+}
+
+/// `?lang=` is read by a script in base.html with its own list of codes: it
+/// must know every content language.
+#[test]
+fn lang_parameter_script_knows_every_content_language() {
+    let base = include_str!("../../../templates/base.html");
+    let line = base
+        .lines()
+        .find(|l| l.contains("var SUP = ["))
+        .expect("SUP list in base.html");
+    for code in crate::web::content_langs::CONTENT_LANGS {
+        assert!(
+            line.contains(&format!("'{code}'")),
+            "{code} missing: {line}"
+        );
+    }
+}
+
+/// Types nobody has placed by hand read from the shortest to the longest.
+#[tokio::test]
+async fn unplaced_event_types_go_from_shortest_to_longest() {
+    let (app, pool, _session, et_id) = setup_test_app().await;
+    let account_id: String = sqlx::query_scalar("SELECT account_id FROM event_types WHERE id = ?")
+        .bind(&et_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE event_types SET duration_min = 25, title = 'Middle', created_at = '2026-06-26 03:15:32' WHERE id = ?")
+        .bind(&et_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (slug, title, min) in [("long", "Longest", 50), ("short", "Shortest", 15)] {
+        sqlx::query(
+            "INSERT INTO event_types (id, account_id, slug, title, duration_min, buffer_before, buffer_after, min_notice_min, enabled, created_at) \
+             VALUES (?, ?, ?, ?, ?, 0, 0, 0, 1, '2026-06-26 03:15:32')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&account_id)
+        .bind(slug)
+        .bind(title)
+        .bind(min)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let body = body_string(app.oneshot(get("/testuser")).await.unwrap()).await;
+    let at = |t: &str| body.find(t).unwrap_or_else(|| panic!("{t} missing"));
+    assert!(
+        at("Shortest") < at("Middle") && at("Middle") < at("Longest"),
+        "{body}"
+    );
 }

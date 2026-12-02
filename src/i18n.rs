@@ -37,6 +37,7 @@ const SUPPORTED_LANGS: &[(&str, &str, &str)] = &[
         include_str!("../i18n/de-formal/main.ftl"),
     ),
     ("it", "Italiano", include_str!("../i18n/it/main.ftl")),
+    ("nl", "Nederlands", include_str!("../i18n/nl/main.ftl")),
 ];
 
 const DEFAULT_LANG: &str = "en";
@@ -1669,6 +1670,7 @@ mod tests {
             ("fr", &["one", "other"]),
             ("es", &["one", "other"]),
             ("it", &["one", "other"]),
+            ("nl", &["one", "other"]),
             ("pt", &["one", "other"]),
         ];
         let plural_keys: Vec<&str> = message_values("en")

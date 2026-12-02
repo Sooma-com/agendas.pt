@@ -70,7 +70,7 @@
     padding: 3rem 1.25rem 2.5rem;
     align-items: flex-start;
   }
-  .container { max-width: 1000px; margin-top: 0; margin-bottom: 0; }
+  .container { max-width: 1000px; margin-top: 0; margin-bottom: 0; --logo-h: 72px; }
   .lp-num { font-variant-numeric: tabular-nums; }
 
   /* The header: logo and the host's card on a tint of the brand accent,
@@ -89,6 +89,7 @@
   .lp-top .logo img { max-height: 72px; max-width: 320px; object-fit: contain; object-position: left center; vertical-align: top; }
   @media (max-width: 760px) {
     .lp-top .logo img { max-height: 48px; max-width: 240px; }
+    .container { --logo-h: 48px; }
   }
 
   /* The host, set like a business card, in one band: the photo; who

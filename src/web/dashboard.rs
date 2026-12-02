@@ -1379,6 +1379,7 @@ pub(super) struct SettingsForm {
     pub(super) bio_fr: Option<String>,
     pub(super) bio_de: Option<String>,
     pub(super) bio_it: Option<String>,
+    pub(super) bio_nl: Option<String>,
     pub(super) default_language: Option<String>,
     pub(super) active_lang_en: Option<String>,
     pub(super) active_lang_pt: Option<String>,
@@ -1386,6 +1387,7 @@ pub(super) struct SettingsForm {
     pub(super) active_lang_fr: Option<String>,
     pub(super) active_lang_de: Option<String>,
     pub(super) active_lang_it: Option<String>,
+    pub(super) active_lang_nl: Option<String>,
     /// "Based in" on the public page; absent (an older form): left as stored.
     based_in: Option<String>,
     /// The spoken languages' codes, one checkbox each.
