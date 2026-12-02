@@ -129,7 +129,13 @@
       width: 100%;
       margin-top: auto;
       margin-bottom: auto;
+      position: relative;
     }
+
+    /* Agendas.pt: language and theme icons at the top right of the page
+       column, level with the logo, scrolling with the page (upstream pins
+       them to the viewport, where they cover text once scrolled). */
+    .page-tools { position: absolute; top: calc((var(--logo-h, 40px) - 36px) / 2); right: 0; display: flex; align-items: center; gap: 0.25rem; z-index: 10; }
 
     .card {
       background: var(--surface);
@@ -572,10 +578,11 @@
   <div class="container">
     {% block content %}{% endblock %}
     {% block footer %}<div class="powered"><span>{{ t("footer-powered-by") }} <a href="https://sooma.com" target="_blank" rel="noopener" style="color:inherit;">Sooma Labs</a> · <a href="/about" style="color:inherit;">{{ t("footer-about") }}</a></span></div>{% endblock %}
+    <div class="page-tools">
     {% block theme_toggle %}
         <button id="theme-toggle" type="button" class="theme-toggle" aria-label="{{ t('base-theme-toggle') }}" title="{{ t('base-theme-toggle') }}"></button>
         <style>
-      .theme-toggle { position: fixed; top: 0.75rem; right: 0.75rem; background: none; border: none; cursor: pointer; padding: 0.4rem; z-index: 10; color: var(--text-muted); line-height: 0; border-radius: 8px; transition: color 0.2s ease, background 0.2s ease; }
+      .theme-toggle { background: none; border: none; cursor: pointer; padding: 0.4rem; color: var(--text-muted); line-height: 0; border-radius: 8px; transition: color 0.2s ease, background 0.2s ease; }
       .theme-toggle:hover { color: var(--text); background: var(--surface-hover, rgba(127,127,127,0.12)); }
       .theme-toggle svg { width: 20px; height: 20px; display: block; }
     </style>
@@ -593,10 +600,11 @@
           </div>
         </div>
         <style>
-      .lang-switch { position: fixed; top: 0.7rem; right: 3rem; z-index: 10; }
-      .lang-switch-btn { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text-muted); cursor: pointer; line-height: 0; transition: color 0.15s ease, background 0.15s ease; }
+      .lang-switch { position: relative; order: -1; }
+      .lang-switch-btn { background: none; border: none; cursor: pointer; padding: 0.4rem; color: var(--text-muted); line-height: 0; border-radius: 8px; transition: color 0.2s ease, background 0.2s ease; }
+      .lang-switch-btn svg { width: 20px; height: 20px; display: block; }
       .lang-switch-btn:hover { color: var(--text); background: var(--surface-hover, rgba(127,127,127,0.12)); }
-      .lang-switch-menu { position: absolute; top: 100%; right: 0; min-width: 9rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.5rem 0.25rem 0.25rem; display: none; flex-direction: column; gap: 1px; }
+      .lang-switch-menu { position: absolute; top: 100%; right: 0; z-index: 20; min-width: 9rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.5rem 0.25rem 0.25rem; display: none; flex-direction: column; gap: 1px; }
       .lang-switch:hover .lang-switch-menu, .lang-switch:focus-within .lang-switch-menu { display: flex; }
       .lang-switch-item { text-align: left; border: none; background: none; cursor: pointer; font-family: inherit; font-size: 0.825rem; color: var(--text); padding: 0.4rem 0.6rem; border-radius: calc(var(--radius) - 2px); white-space: nowrap; }
       .lang-switch-item:hover { background: var(--surface-hover, rgba(127,127,127,0.12)); }
@@ -633,6 +641,7 @@
         })();
         </script>
     {% endblock %}
+    </div>
   </div>
 <script>
 // CSRF protection: inject _csrf hidden field into all POST forms
