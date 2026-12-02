@@ -100,6 +100,28 @@ async fn about_page_follows_the_visitor() {
 }
 
 #[tokio::test]
+async fn dutch_is_offered_for_pages_and_content() {
+    let (app, pool, _session, _et_id) = setup_test_app().await;
+    let body = body_string(
+        app.clone()
+            .oneshot(get_with_language("/about", "nl-NL,nl;q=0.9"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(body.contains("Gratis afspraken plannen"), "{body}");
+    assert!(body.contains("<html lang=\"nl\""), "{}", &body[..200]);
+    sqlx::query(
+        "UPDATE users SET language = 'pt', active_languages = 'nl' WHERE username = 'testuser'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let page = body_string(app.oneshot(get("/testuser")).await.unwrap()).await;
+    assert!(page.contains("Nederlands"), "the switcher offers Dutch");
+}
+
+#[tokio::test]
 async fn event_type_title_follows_the_visitor_language() {
     let (app, pool, _session, et_id) = setup_test_app().await;
     sqlx::query("UPDATE event_types SET default_lang = 'pt', title = 'Reunião' WHERE id = ?")

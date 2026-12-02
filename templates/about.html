@@ -50,6 +50,14 @@
   <p>Per iniziare, contattaci: <a href="mailto:support@sooma.com">support@sooma.com</a></p>
   <h2>Open source e licenza</h2>
   <p>Il servizio di prenotazione è basato su una piattaforma di pianificazione open-source indipendente creata da Olivier Lambert, ed è distribuito con la <strong>GNU Affero General Public License v3 (AGPL-3.0)</strong>. Il codice sorgente completo di questo servizio è disponibile su: <a href="https://github.com/Sooma-com/agendas.pt" target="_blank" rel="noopener">github.com/Sooma-com/agendas.pt</a></p>
+  {% elif lang == 'nl' %}
+  <span class="about-badge">Nieuw</span>
+  <h1>Gratis afspraken plannen voor Sooma-klanten</h1>
+  <p>De afsprakenplanner is gratis en als service beschikbaar voor alle klanten van de <a href="https://sooma.com" target="_blank" rel="noopener">e-maildienst van Sooma</a>. Dit aanbod blijft gelden zolang de dienst geen vastgesteld commercieel aanbod heeft.</p>
+  <div class="about-callout">Zodra het commerciële aanbod start, krijgen klanten die zich nu aanmelden <strong>12 maanden extra gratis</strong>.</div>
+  <p>Wil je beginnen? Neem contact met ons op: <a href="mailto:support@sooma.com">support@sooma.com</a></p>
+  <h2>Open source en licentie</h2>
+  <p>De afsprakendienst is gebouwd op een onafhankelijk open-source planningsplatform van Olivier Lambert en wordt verspreid onder de <strong>GNU Affero General Public License v3 (AGPL-3.0)</strong>. De volledige broncode van deze dienst is beschikbaar op: <a href="https://github.com/Sooma-com/agendas.pt" target="_blank" rel="noopener">github.com/Sooma-com/agendas.pt</a></p>
   {% else %}
   <span class="about-badge">New</span>
   <h1>Free scheduling for Sooma customers</h1>
@@ -59,7 +67,7 @@
   <h2>Open source &amp; licence</h2>
   <p>The booking service is built on an independent open-source scheduling platform created by Olivier Lambert, and is distributed under the <strong>GNU Affero General Public License v3 (AGPL-3.0)</strong>. The complete source code of this service is available at: <a href="https://github.com/Sooma-com/agendas.pt" target="_blank" rel="noopener">github.com/Sooma-com/agendas.pt</a></p>
   {% endif %}
-  <p style="margin-top: 1.5rem;"><a href="/" onclick="if (history.length > 1) { history.back(); return false; }">&larr; {% if lang == 'pt' %}Voltar{% elif lang == 'es' %}Volver{% elif lang == 'fr' %}Retour{% elif lang in ["de", "de-formal"] %}Zurück{% elif lang == 'it' %}Indietro{% else %}Back{% endif %}</a></p>
+  <p style="margin-top: 1.5rem;"><a href="/" onclick="if (history.length > 1) { history.back(); return false; }">&larr; {% if lang == 'pt' %}Voltar{% elif lang == 'es' %}Volver{% elif lang == 'fr' %}Retour{% elif lang in ["de", "de-formal"] %}Zurück{% elif lang == 'it' %}Indietro{% elif lang == 'nl' %}Terug{% else %}Back{% endif %}</a></p>
   <p class="about-copyright">&copy; 2026 <a href="https://sooma.com" target="_blank" rel="noopener" style="color: inherit;">Sooma.com</a></p>
 </div>
 {% endblock %}

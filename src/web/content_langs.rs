@@ -15,7 +15,7 @@ use super::*;
 /// The languages content can be written in, in display order. `de-formal` is
 /// a register of the interface, not a content language: German content is
 /// stored under `de`.
-pub(super) const CONTENT_LANGS: [&str; 6] = ["en", "pt", "es", "fr", "de", "it"];
+pub(super) const CONTENT_LANGS: [&str; 7] = ["en", "pt", "es", "fr", "de", "it", "nl"];
 
 /// The content language a page language reads: German content for both
 /// registers of German.
@@ -159,6 +159,7 @@ pub(super) fn form_title_for<'a>(form: &'a EventTypeForm, lang: &str) -> Option<
         "fr" => form.title_fr.as_deref(),
         "de" => form.title_de.as_deref(),
         "it" => form.title_it.as_deref(),
+        "nl" => form.title_nl.as_deref(),
         _ => None,
     })
 }
@@ -172,6 +173,7 @@ pub(super) fn form_desc_for<'a>(form: &'a EventTypeForm, lang: &str) -> Option<&
         "fr" => form.description_fr.as_deref(),
         "de" => form.description_de.as_deref(),
         "it" => form.description_it.as_deref(),
+        "nl" => form.description_nl.as_deref(),
         _ => None,
     })
 }
@@ -192,6 +194,7 @@ fn form_title_for_raw<'a>(form: &'a EventTypeForm, lang: &str) -> Option<&'a str
         "fr" => form.title_fr.as_deref(),
         "de" => form.title_de.as_deref(),
         "it" => form.title_it.as_deref(),
+        "nl" => form.title_nl.as_deref(),
         _ => None,
     }
 }
@@ -204,6 +207,7 @@ fn form_desc_for_raw<'a>(form: &'a EventTypeForm, lang: &str) -> Option<&'a str>
         "fr" => form.description_fr.as_deref(),
         "de" => form.description_de.as_deref(),
         "it" => form.description_it.as_deref(),
+        "nl" => form.description_nl.as_deref(),
         _ => None,
     }
 }
@@ -513,6 +517,7 @@ pub(super) fn form_bio_for<'a>(form: &'a SettingsForm, lang: &str) -> Option<&'a
         "fr" => form.bio_fr.as_deref(),
         "de" => form.bio_de.as_deref(),
         "it" => form.bio_it.as_deref(),
+        "nl" => form.bio_nl.as_deref(),
         _ => None,
     })
 }
@@ -534,6 +539,7 @@ pub(super) fn posted_content_langs(form: &SettingsForm) -> Option<(String, Strin
         ("fr", &form.active_lang_fr),
         ("de", &form.active_lang_de),
         ("it", &form.active_lang_it),
+        ("nl", &form.active_lang_nl),
     ];
     let active = flags
         .iter()
@@ -680,6 +686,7 @@ fn form_team_name_for<'a>(form: &'a GroupSettingsForm, lang: &str) -> Option<&'a
         "fr" => form.name_fr.as_deref(),
         "de" => form.name_de.as_deref(),
         "it" => form.name_it.as_deref(),
+        "nl" => form.name_nl.as_deref(),
         _ => None,
     })
 }
@@ -693,6 +700,7 @@ fn form_team_desc_for<'a>(form: &'a GroupSettingsForm, lang: &str) -> Option<&'a
         "fr" => form.description_fr.as_deref(),
         "de" => form.description_de.as_deref(),
         "it" => form.description_it.as_deref(),
+        "nl" => form.description_nl.as_deref(),
         _ => None,
     })
 }

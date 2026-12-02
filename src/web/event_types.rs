@@ -265,7 +265,9 @@ pub(super) struct EventTypeForm {
     pub(super) title_de: Option<String>,
     pub(super) description_de: Option<String>,
     pub(super) title_it: Option<String>,
+    pub(super) title_nl: Option<String>,
     pub(super) description_it: Option<String>,
+    pub(super) description_nl: Option<String>,
     /// Agendas.pt: follow the owner's live default schedule (checkbox,
     /// personal event types only).
     pub(super) follow_default_availability: Option<String>,

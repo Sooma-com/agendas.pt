@@ -857,6 +857,7 @@ mod tests {
         assert_eq!(days_phrase("es", &[1, 2, 3, 4], true), "Lun a jue");
         assert_eq!(days_phrase("pt", &[1, 2, 3, 4, 5], true), "Seg a sex");
         assert_eq!(days_phrase("it", &[1, 2, 3], true), "Lun–mer");
+        assert_eq!(days_phrase("nl", &[1, 2, 3], true), "ma t/m wo");
         let v = usual_hours("de", &week, "Europe/Berlin").unwrap();
         assert_eq!(rows(&v), ["Mo–Do: 09:00 bis 17:30", "Fr: 09:00 bis 16:00"]);
         let every: Vec<_> = (0..=6).map(|d| rule(d, "10:00", "16:00")).collect();

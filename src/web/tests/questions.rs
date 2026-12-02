@@ -619,7 +619,7 @@ fn every_editor_refusal_is_translated() {
     let src = include_str!("../questions.rs");
     for key in keys {
         assert!(src.contains(&format!("\"{key}\"")), "{key} is not used");
-        for lang in ["en", "fr", "de", "es", "it", "pt"] {
+        for lang in ["en", "fr", "de", "es", "it", "pt", "nl"] {
             let text = EditorError { key, position: 3 }.message(lang);
             assert_ne!(text, key, "{lang}: {key} missing");
         }
