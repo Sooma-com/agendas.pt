@@ -4,7 +4,7 @@ use clap::Subcommand;
 use colored::Colorize;
 
 use crate::caldav::CaldavClient;
-use crate::utils::{extract_vevent_field, parse_ical_datetime, prompt_password, split_vevents};
+use crate::utils::{extract_vevent_field, parse_ical_datetime, read_secret, split_vevents};
 
 #[derive(Subcommand)]
 pub enum ResourceCommands {
@@ -16,6 +16,10 @@ pub enum ResourceCommands {
         /// Username for authenticated CalDAV access (password prompted)
         #[arg(long)]
         username: Option<String>,
+        /// Read the password from stdin instead of the terminal (for scripts).
+        /// Needs --username.
+        #[arg(long, requires = "username")]
+        password_stdin: bool,
         /// Write test: PUT a temporary event, verify it exists, then delete it
         #[arg(long)]
         write_test: bool,
@@ -27,15 +31,21 @@ pub async fn run(cmd: ResourceCommands) -> Result<()> {
         ResourceCommands::Probe {
             url,
             username,
+            password_stdin,
             write_test,
-        } => probe(&url, username.as_deref(), write_test).await,
+        } => probe(&url, username.as_deref(), password_stdin, write_test).await,
     }
 }
 
-async fn probe(url: &str, username: Option<&str>, write_test: bool) -> Result<()> {
+async fn probe(
+    url: &str,
+    username: Option<&str>,
+    password_stdin: bool,
+    write_test: bool,
+) -> Result<()> {
     let password = match username {
-        Some(_) => prompt_password("Password: "),
-        None => String::new(),
+        Some(_) => read_secret("Password", password_stdin)?,
+        None => Default::default(),
     };
     let username = username.unwrap_or("");
 
@@ -197,8 +207,20 @@ async fn full_discovery(client: &CaldavClient) {
 
 /// GET the URL and return the body if it looks like an ICS feed.
 async fn fetch_ics_feed(url: &str, username: &str, password: &str) -> Result<Option<String>> {
-    let client = reqwest::Client::builder()
+    // Literals never reach the guarded resolver, and the resolver lets a
+    // proxy's own host through: refuse both here, as the server's feed fetch
+    // does.
+    if reqwest::Url::parse(url).is_ok_and(|u| crate::net_guard::url_refused(&u)) {
+        anyhow::bail!(crate::net_guard::REFUSED);
+    }
+    // The same guarded client the server uses (#363), so the probe reports
+    // what calrs itself will be able to reach.
+    let client = crate::net_guard::client_builder()
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(crate::net_guard::redirects(
+            10,
+            crate::net_guard::Allowlist::Settings,
+        ))
         .build()?;
     let mut req = client.get(url);
     if !username.is_empty() {
@@ -217,7 +239,7 @@ async fn fetch_ics_feed(url: &str, username: &str, password: &str) -> Result<Opt
         .and_then(|v| v.to_str().ok())
         .map(|ct| ct.contains("text/calendar"))
         .unwrap_or(false);
-    let body = resp.text().await?;
+    let body = crate::utils::normalize_line_endings(&resp.text().await?).into_owned();
     if is_calendar || body.contains("BEGIN:VCALENDAR") {
         Ok(Some(body))
     } else {
@@ -230,11 +252,8 @@ fn report_ics_feed(body: &str) {
         println!("    Feed is valid but currently empty (no events published yet)");
         return;
     }
-    if let Some(name) = body
-        .lines()
-        .find(|l| l.starts_with("X-WR-CALNAME"))
-        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
-    {
+    // The same reader the admin form uses, which unfolds a long name.
+    if let Some(name) = crate::resources::feed_calendar_name(body) {
         println!("    Calendar name: {}", name.bold());
     } else {
         println!(
@@ -318,5 +337,23 @@ async fn run_write_test(client: &CaldavClient, url: &str) {
         ),
         Ok(true) => println!("{} Event still present after DELETE", "✗".red()),
         Err(e) => println!("{} Could not verify deletion: {}", "!".yellow(), e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The probe refuses a private IP literal before connecting, as the
+    /// server's feed fetch does (#363): literals never reach the resolver.
+    #[tokio::test]
+    async fn the_feed_probe_refuses_a_private_literal() {
+        let _lock = crate::test_support::ENV_LOCK.lock().await;
+        let _env = crate::test_support::EnvGuard::new();
+        let _strict = crate::net_guard::strict();
+        for url in ["http://10.1.2.3/feed.ics", "http://[fd12::1]:8080/feed.ics"] {
+            let err = fetch_ics_feed(url, "", "").await.unwrap_err();
+            assert_eq!(err.to_string(), crate::net_guard::REFUSED, "{url}");
+        }
     }
 }

@@ -1,49 +1,54 @@
 {% extends "dashboard_base.html" %}
 {% block title %}{{ t("settings-page-title") }} — Agendas.pt{% endblock %}
+{% block main_class %}has-cards{% endblock %}
 {% block dashboard_content %}
-<div class="card">
-  <h1>{{ t("settings-heading") }}</h1>
+{% import "partials/icons.html" as ic %}
+<header class="page-header">
+  <div class="page-header-text">
+    <h1 class="page-title">{{ t("settings-heading") }}</h1>
+    <p class="page-subtitle">{{ t("settings-subtitle") }}</p>
+  </div>
+  <div class="page-actions">
+    <a href="/dashboard/settings/apps" class="ui-btn">{{ t("apps-heading") }}</a>
+    <a href="/dashboard/settings/api-tokens" class="ui-btn">{{ t("api-tokens-heading") }}</a>
+    {% if local_auth and not impersonating %}
+    <a href="/dashboard/settings/mfa" class="ui-btn">{{ t("mfa-manage") }}</a>
+    {% endif %}
+  </div>
+</header>
 
-  {% if success %}
-    <div class="success" style="margin-top: 1rem; padding: 0.75rem 1rem; border-radius: var(--radius); background: var(--success-bg, #e6f9e6); color: var(--success, #2d7a2d); border: 1px solid var(--success, #2d7a2d);">{{ success }}</div>
-  {% endif %}
-
-  {% if error %}
-    <div class="error" style="margin-top: 1rem;">{{ error }}</div>
-  {% endif %}
+{% if success %}
+  <div class="notice notice--success success" data-flash="success">{{ success }}</div>
+{% endif %}
+{% if error %}
+  <div class="notice notice--error error" role="alert">{{ ic.icon("alert") }}<span>{{ error }}</span></div>
+{% endif %}
 
   {% if username %}
-  <div style="margin-top: 1.25rem; margin-bottom: 1.5rem; padding: 1rem; border-radius: var(--radius); background: var(--accent-subtle, rgba(99,102,241,0.06)); border: 1px solid var(--accent-border, rgba(99,102,241,0.2));">
-    <label style="display: block; font-weight: 500; margin-bottom: 0.5rem; font-size: 0.875rem;">{{ t("settings-public-page-label") }}</label>
+<section class="card" aria-labelledby="set-public">
+  <div class="card-head"><h2 id="set-public">{{ t("settings-public-page-label") }}</h2></div>
+  <div class="card-body">
     <div style="display: flex; gap: 0.5rem; align-items: center;">
-      <input type="text" id="public-url" readonly value="" style="flex: 1; font-size: 0.85rem; padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); font-family: monospace;">
-      <button type="button" id="copy-url-btn" class="slot-btn" style="cursor: pointer; font-weight: 600; color: var(--accent); border-color: var(--accent); white-space: nowrap;">{{ t("settings-copy") }}</button>
-      <a id="open-url-link" href="" target="_blank" rel="noopener noreferrer" class="slot-btn" style="text-decoration: none; font-size: 0.85rem; white-space: nowrap;">{{ t("settings-open") }} &#8599;</a>
+      <input type="text" id="public-url" aria-labelledby="set-public" readonly value="" style="flex: 1; font-size: 0.85rem; padding: 0.5rem 0.75rem; border: 1px solid var(--border-hover); border-radius: var(--r-control); background: var(--paper); color: var(--ink); font-family: inherit; font-variant-numeric: tabular-nums;">
+      <button type="button" id="copy-url-btn" class="ui-btn" data-copy-path="/{{ username }}">{{ ic.icon("copy", 14) }}{{ t("settings-copy") }}</button>
+      <a id="open-url-link" href="/{{ username }}" target="_blank" rel="noopener noreferrer" class="ui-btn">{{ t("settings-open") }}{{ ic.icon("external", 13) }}</a>
     </div>
   </div>
+</section>
   <script>
   (function() {
     var url = window.location.origin + '/{{ username }}';
     document.getElementById('public-url').value = url;
     document.getElementById('open-url-link').href = url;
-    document.getElementById('copy-url-btn').addEventListener('click', function() {
-      var btn = this;
-      navigator.clipboard.writeText(url).then(function() {
-        btn.textContent = {{ t('settings-copied') | tojson }};
-        btn.style.color = 'var(--success)';
-        btn.style.borderColor = 'var(--success)';
-        setTimeout(function() { btn.textContent = {{ t('settings-copy') | tojson }}; btn.style.color = 'var(--accent)'; btn.style.borderColor = 'var(--accent)'; }, 1500);
-      });
-    });
   })();
   </script>
   {% endif %}
 
-  <!-- Avatar -->
-  <div style="margin-top: 1.25rem; margin-bottom: 1.5rem;">
-    <label style="display: block; font-weight: 500; margin-bottom: 0.5rem; font-size: 0.875rem;">{{ t("settings-avatar") }}</label>
+<section class="card" aria-labelledby="set-avatar">
+  <div class="card-head"><h2 id="set-avatar">{{ t("settings-avatar") }}</h2></div>
+  <div class="card-body">
     <div style="display: flex; align-items: center; gap: 1rem;">
-      <div style="width: 64px; height: 64px; border-radius: 50%; background: var(--accent); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 600; font-size: 1.25rem; flex-shrink: 0; overflow: hidden;">
+      <div style="width: 64px; height: 64px; border-radius: 50%; background: var(--data-busy); color: var(--ink); display: flex; align-items: center; justify-content: center; font-weight: 600; font-size: 1.25rem; flex-shrink: 0; overflow: hidden;">
         {% if has_avatar %}
           <img src="/avatar/{{ user_id }}" alt="" style="width: 100%; height: 100%; object-fit: cover;">
         {% else %}
@@ -52,19 +57,28 @@
       </div>
       <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
         <form method="post" action="/dashboard/settings/avatar" enctype="multipart/form-data" style="margin: 0; display: flex; gap: 0.5rem; align-items: center;">
-          <input type="file" name="avatar" accept="image/*" required style="font-size: 0.85rem;">
-          <button type="submit" class="slot-btn" style="cursor: pointer; font-weight: 600; color: var(--accent); border-color: var(--accent);">{{ t("settings-upload") }}</button>
+          <input type="file" name="avatar" accept="image/png,image/jpeg,image/gif,image/webp" data-max-bytes="{{ avatar_max_bytes }}" data-too-big="{{ t('avatar-upload-refused') }}" required style="font-size: 0.85rem;">
+          <button type="submit" class="ui-btn">{{ t("settings-upload") }}</button>
         </form>
         {% if has_avatar %}
         <form method="post" action="/dashboard/settings/avatar/delete" style="margin: 0;">
-          <button type="submit" class="slot-btn" style="cursor: pointer; font-size: 0.85rem; color: var(--error-text);">{{ t("settings-remove") }}</button>
+          <button type="submit" class="ui-btn ui-btn--danger">{{ t("settings-remove") }}</button>
         </form>
         {% endif %}
       </div>
     </div>
+    {% if upload_error == "avatar" %}
+    <p style="color: var(--error-text); font-size: 0.875rem; margin-top: 0.75rem;">{{ t("avatar-upload-refused") }}</p>
+    {% elif upload_error == "avatar-save" %}
+    <p style="color: var(--error-text); font-size: 0.875rem; margin-top: 0.75rem;">{{ t("avatar-upload-save-failed") }}</p>
+    {% endif %}
   </div>
+</section>
 
-  <form method="POST" style="margin-top: 0;">
+  <form method="POST" style="margin-top: 0;" data-dirty-guard>
+    <section class="card" aria-labelledby="set-profile">
+      <div class="card-head"><h2 id="set-profile">{{ t("settings-card-profile") }}</h2></div>
+      <div class="card-body">
     <div class="form-group">
       <label for="name">{{ t("settings-display-name") }}</label>
       <input type="text" id="name" name="name" required maxlength="255" value="{{ form_name }}" placeholder="{{ t('settings-display-name-placeholder') }}">
@@ -82,33 +96,51 @@
       <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">{{ t("settings-title-help") }}</span>
     </div>
 
+    <div class="form-group">
+      <label for="based_in">{{ t("settings-based-in") }} <span class="hint">{{ t("team-form-optional") }}</span></label>
+      <input type="text" id="based_in" name="based_in" maxlength="80" value="{{ form_based_in }}" placeholder="{{ t('settings-based-in-placeholder') }}">
+      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">{{ t("settings-based-in-help") }}</span>
+    </div>
+
+    <fieldset class="form-group" style="border: 0; padding: 0; margin-inline: 0; min-width: 0;">
+      <legend style="font-weight: 500; font-size: 0.875rem; margin-bottom: 0.4rem; padding: 0;">{{ t("settings-speaks") }} <span class="hint">{{ t("team-form-optional") }}</span></legend>
+      <input type="hidden" name="spoken_languages_shown" value="1">
+      <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr)); gap: 0.3rem 1rem;">
+        {% for o in spoken_options %}<label style="display: flex; align-items: center; gap: 0.45rem; font-weight: 400; font-size: 0.9rem; margin: 0;"><input type="checkbox" name="spoken_languages" value="{{ o.value }}"{% if o.checked %} checked{% endif %} style="width: auto; margin: 0;"> {{ o.label }}</label>{% endfor %}
+      </div>
+      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.35rem;">{{ t("settings-speaks-help") }}</span>
+    </fieldset>
+
+    {#- Agendas.pt: the bio per content language (`bio`, then `bio_<code>`). -#}
     <div class="form-group i18n-field">
       <div class="i18n-head">
-        <label for="bio">Bio</label>
+        <label for="bio">{{ t("settings-bio") }}</label>
+        {% if bio_languages | length > 1 %}
         <div class="i18n-tabs" data-i18n-tabs>
-          {% for l in bio_languages %}<button type="button" data-i18n-tab="{{ l.code }}"{% if l.is_default %} class="active" title="Default language"{% endif %}>{{ l.code | upper }}{% if l.is_default %}<span class="i18n-default-dot" aria-hidden="true">&bull;</span>{% endif %}</button>{% endfor %}
+          {% for l in bio_languages %}<button type="button" data-i18n-tab="{{ l.code }}"{% if l.is_default %} class="active" title="{{ t('etf-lang-default') }}"{% endif %}>{{ l.code | upper }}{% if l.is_default %}<span class="i18n-default-dot" aria-hidden="true">&bull;</span>{% endif %}</button>{% endfor %}
         </div>
+        {% endif %}
       </div>
       {% for l in bio_languages %}
       {% set bid = "bio" if l.is_default else "bio_" ~ l.code %}
       <div data-i18n-pane="{{ l.code }}" {% if not l.is_default %}hidden{% endif %}>
-      <div style="border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden;">
-        <div class="md-toolbar" data-target="{{ bid }}" style="display: flex; gap: 0.25rem; padding: 0.375rem 0.5rem; background: var(--surface-hover); border-bottom: 1px solid var(--border);">
-          <button type="button" data-action="bold" title="Bold (Ctrl+B)" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; font-weight: 700; font-size: 0.85rem; color: var(--text); font-family: inherit; line-height: 1;">B</button>
-          <button type="button" data-action="italic" title="Italic (Ctrl+I)" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; font-style: italic; font-size: 0.85rem; color: var(--text); font-family: inherit; line-height: 1;">I</button>
-          <button type="button" data-action="strikethrough" title="Strikethrough" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; text-decoration: line-through; font-size: 0.85rem; color: var(--text); font-family: inherit; line-height: 1;">S</button>
-          <button type="button" data-action="code" title="Inline code" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; font-family: monospace; font-size: 0.85rem; color: var(--text); line-height: 1;">&lt;/&gt;</button>
-          <div style="width: 1px; background: var(--border); margin: 0.125rem 0.25rem;"></div>
-          <button type="button" data-action="link" title="{{ t('editor-link') }}" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; font-size: 0.85rem; color: var(--text); font-family: inherit; line-height: 1;">&#128279;</button>
-          <div style="flex: 1;"></div>
-          <button type="button" class="md-preview-toggle" title="{{ t('editor-toggle-preview') }}" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; font-size: 0.75rem; color: var(--text-muted); font-family: inherit; line-height: 1;">{{ t("editor-preview") }}</button>
+        <div style="border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden;">
+          <div class="md-toolbar" data-target="{{ bid }}" style="display: flex; gap: 0.25rem; padding: 0.375rem 0.5rem; background: var(--surface-hover); border-bottom: 1px solid var(--border);">
+            <button type="button" data-action="bold" title="{{ t('editor-bold') }}" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; font-weight: 700; font-size: 0.85rem; color: var(--text); font-family: inherit; line-height: 1;">B</button>
+            <button type="button" data-action="italic" title="{{ t('editor-italic') }}" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; font-style: italic; font-size: 0.85rem; color: var(--text); font-family: inherit; line-height: 1;">I</button>
+            <button type="button" data-action="strikethrough" title="{{ t('editor-strikethrough') }}" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; text-decoration: line-through; font-size: 0.85rem; color: var(--text); font-family: inherit; line-height: 1;">S</button>
+            <button type="button" data-action="code" title="{{ t('editor-code') }}" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; font-family: monospace; font-size: 0.85rem; color: var(--text); line-height: 1;">&lt;/&gt;</button>
+            <div style="width: 1px; background: var(--border); margin: 0.125rem 0.25rem;"></div>
+            <button type="button" data-action="link" title="{{ t('editor-link') }}" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; font-size: 0.85rem; color: var(--text); font-family: inherit; line-height: 1;">{{ ic.icon("link", 14) }}</button>
+            <div style="flex: 1;"></div>
+            <button type="button" class="md-preview-toggle" title="{{ t('editor-toggle-preview') }}" style="padding: 0.25rem 0.5rem; background: none; border: 1px solid transparent; border-radius: 3px; cursor: pointer; font-size: 0.75rem; color: var(--text-muted); font-family: inherit; line-height: 1;">{{ t("editor-preview") }}</button>
+          </div>
+          <textarea id="{{ bid }}" name="{{ bid }}" rows="3" placeholder="{{ t('settings-bio-placeholder') }}" style="border: none; border-radius: 0; width: 100%; resize: vertical; padding: 0.5rem 0.75rem; font-family: inherit; font-size: 0.9rem; background: var(--surface); color: var(--text); box-sizing: border-box;">{{ form_bios[l.code] }}</textarea>
+          <div id="{{ bid }}-preview" style="display: none; padding: 0.5rem 0.75rem; min-height: 4rem; font-size: 0.9rem; color: var(--text); background: var(--surface);"></div>
         </div>
-        <textarea id="{{ bid }}" name="{% if l.is_default %}bio{% else %}bio_{{ l.code }}{% endif %}" rows="3" placeholder="Tell people a bit about yourself..." style="border: none; border-radius: 0; width: 100%; resize: vertical; padding: 0.5rem 0.75rem; font-family: inherit; font-size: 0.9rem; background: var(--surface); color: var(--text); box-sizing: border-box;">{{ form_bios[l.code] }}</textarea>
-        <div id="{{ bid }}-preview" style="display: none; padding: 0.5rem 0.75rem; min-height: 4rem; font-size: 0.9rem; color: var(--text); background: var(--surface);"></div>
-      </div>
       </div>
       {% endfor %}
-      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">Shown on your public booking page. Supports **bold**, *italic*, ~~strikethrough~~, `code`, and [links](url). Other languages fall back to the default when blank.</span>
+      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">{{ t("settings-bio-help") }}</span>
     </div>
 
     <div class="form-group">
@@ -121,42 +153,15 @@
     <div class="form-group">
       <label for="timezone">{{ t("settings-timezone") }}</label>
       <select id="timezone" name="timezone" style="width: 100%; padding: 0.5rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); font-size: 0.9rem;">
-        {% for tz in tz_options %}
-          <option value="{{ tz.value }}" {% if tz.value == form_timezone %}selected{% endif %}>{{ tz.label }}</option>
+        {% for group in tz_options %}
+          <optgroup label="{{ group.label }}">
+          {% for tz in group.options %}
+            <option value="{{ tz.value }}"{% if tz.selected %} selected{% endif %}>{{ tz.label }}</option>
+          {% endfor %}
+          </optgroup>
         {% endfor %}
       </select>
       <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">{{ t("settings-timezone-help") }}</span>
-    </div>
-
-    <div class="form-group" style="margin-top: 1rem;">
-      <label for="default_language">Default content language</label>
-      <select id="default_language" name="default_language" style="width: 100%; padding: 0.5rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); font-size: 0.9rem;">
-        {% for l in language_options %}
-          <option value="{{ l.code }}" {% if l.is_default %}selected{% endif %}>{{ l.label }}</option>
-        {% endfor %}
-      </select>
-      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">The language your event titles and descriptions are written in by default. Visitors see this when their own language isn't offered.</span>
-    </div>
-
-    <div class="form-group" style="margin-top: 1rem;">
-      <label>Additional languages</label>
-      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">Tick the languages you want to offer translated titles and descriptions in. The default language is always on.</span>
-      <div id="active-languages" style="display: flex; flex-direction: column; gap: 0.4rem; margin-top: 0.6rem;">
-        {% for l in language_options %}
-        <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer; font-size: 0.9rem;">
-          <input type="checkbox" name="active_lang_{{ l.code }}" value="on" data-lang="{{ l.code }}" {% if l.is_active %}checked{% endif %} {% if l.is_default %}disabled{% endif %} style="width: auto;">
-          {{ l.label }}{% if l.is_default %} <span class="hint" style="color: var(--text-muted);">(default)</span>{% endif %}
-        </label>
-        {% endfor %}
-      </div>
-    </div>
-
-    <div class="form-group" style="margin-top: 1rem;">
-      <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
-        <input type="checkbox" name="allow_dynamic_group" {% if allow_dynamic_group %}checked{% endif %} style="width: auto;">
-        {{ t("settings-dynamic-group") }}
-      </label>
-      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">{{ t("settings-dynamic-group-help", example='<code>/you+them/meeting</code>') | safe }}</span>
     </div>
 
     <div class="form-group" style="margin-top: 1rem;">
@@ -167,32 +172,76 @@
       <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">{{ t("settings-lend-resource-help") }}</span>
     </div>
 
-    <div id="availability" style="border-top: 1px solid var(--border); padding-top: 1.25rem; margin-top: 1.25rem;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
-        <h3 style="font-size: 0.95rem; margin-bottom: 0;">{{ t("settings-default-availability") }}</h3>
-        <button type="button" id="copy-to-all-btn" style="padding: 0.25rem 0.625rem; border: 1px solid var(--border); border-radius: var(--radius); background: transparent; color: var(--text-muted); cursor: pointer; font-size: 0.75rem; transition: all 0.15s ease;" title="{{ t('settings-copy-to-all-title') }}">{{ t("settings-copy-to-all") }}</button>
       </div>
-      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 0.75rem;">{{ t("settings-default-availability-help") }}</span>
-      <div id="schedule-container" style="display: flex; flex-direction: column; gap: 0.25rem;"></div>
-      <input type="hidden" name="avail_schedule" id="avail_schedule" value="{{ form_avail_schedule | default(value='') }}">
+    </section>
+
+    <section class="card" aria-labelledby="set-language">
+      <div class="card-head"><h2 id="set-language">{{ t("settings-card-languages") }}</h2></div>
+      <div class="card-body">
+    {#- Agendas.pt: one default language (content default, dashboard and
+        emails) plus the languages content is offered in. Public pages
+        follow the visitor, so the public page language choice is not shown. -#}
+    <div class="form-group">
+      <label for="default_language">{{ t("settings-default-language") }}</label>
+      <select id="default_language" name="default_language" style="width: 100%; padding: 0.5rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); font-size: 0.9rem;">
+        {% for l in language_options %}
+          <option value="{{ l.code }}" {% if l.is_default %}selected{% endif %}>{{ l.label }}</option>
+        {% endfor %}
+      </select>
+      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">{{ t("settings-default-language-help") }}</span>
     </div>
 
-    <button type="submit" class="btn" style="margin-top: 1.5rem;">{{ t("settings-save") }}</button>
-  </form>
-</div>
+    <div class="form-group">
+      <label>{{ t("settings-active-languages") }}</label>
+      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">{{ t("settings-active-languages-help") }}</span>
+      <div id="active-languages" style="display: flex; flex-direction: column; gap: 0.4rem; margin-top: 0.6rem;">
+        {% for l in language_options %}
+        <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer; font-size: 0.9rem;">
+          <input type="checkbox" name="active_lang_{{ l.code }}" value="on" data-lang="{{ l.code }}" {% if l.is_active %}checked{% endif %} {% if l.is_default %}disabled{% endif %} style="width: auto;">
+          {{ l.label }}{% if l.is_default %} <span class="hint" style="color: var(--text-muted);">{{ t("settings-active-languages-default") }}</span>{% endif %}
+        </label>
+        {% endfor %}
+      </div>
+    </div>
 
-<div class="card" style="margin-top: 1.25rem;">
-  <h2 style="font-size: 1rem; margin-bottom: 0.75rem;">{{ t("settings-appearance") }}</h2>
-  <div id="theme-picker" style="display: flex; gap: 0.5rem;">
-    <button type="button" data-theme="system" class="slot-btn" style="cursor: pointer; font-size: 0.85rem; padding: 0.5rem 1rem; display: flex; align-items: center; gap: 0.375rem;">
-      <span style="font-size: 0.9rem;">&#128187;</span> {{ t("settings-theme-system") }}
-    </button>
-    <button type="button" data-theme="light" class="slot-btn" style="cursor: pointer; font-size: 0.85rem; padding: 0.5rem 1rem; display: flex; align-items: center; gap: 0.375rem;">
-      <span style="font-size: 0.9rem;">&#9728;&#65039;</span> {{ t("settings-theme-light") }}
-    </button>
-    <button type="button" data-theme="dark" class="slot-btn" style="cursor: pointer; font-size: 0.85rem; padding: 0.5rem 1rem; display: flex; align-items: center; gap: 0.375rem;">
-      <span style="font-size: 0.9rem;">&#127769;</span> {{ t("settings-theme-dark") }}
-    </button>
+      </div>
+    </section>
+
+    <section class="card" id="availability" aria-labelledby="set-avail">
+      <div class="card-head"><h2 id="set-avail">{{ t("settings-default-availability") }}</h2>
+        <button type="button" id="copy-to-all-btn" class="ui-btn ui-btn--sm" title="{{ t('settings-copy-to-all-title') }}">{{ t("settings-copy-to-all") }}</button>
+      </div>
+      <div class="card-body">
+      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 0.75rem;">{{ t("settings-default-availability-help") }} {{ t("time-off-hint", link='<a href="/dashboard/time-off">' ~ (t("nav-time-off") | escape) ~ '</a>') | safe }}</span>
+      {% set week_start_inherit = "site" %}
+      {% include "week_start_select.html" %}
+      <div id="schedule-container" style="display: flex; flex-direction: column; gap: 0.25rem;"></div>
+      <input type="hidden" name="avail_schedule" id="avail_schedule" value="{{ form_avail_schedule | default(value='') }}">
+    <div class="form-group" style="margin-top: 1.25rem;">
+      <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
+        <input type="checkbox" name="allow_dynamic_group" {% if allow_dynamic_group %}checked{% endif %} style="width: auto;">
+        {{ t("settings-dynamic-group") }}
+      </label>
+      <span class="hint" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 0.25rem;">{{ t("settings-dynamic-group-help", example='<code>/you+them/meeting</code>') | safe }}</span>
+    </div>
+      </div>
+    </section>
+
+    <div class="form-savebar">
+      <span class="form-savebar-status" role="status">{{ t("dash-unsaved") }}</span>
+      <span class="form-savebar-hint"><kbd>Ctrl</kbd><kbd>S</kbd></span>
+      <button type="submit" class="btn">{{ t("settings-save") }}</button>
+    </div>
+  </form>
+
+
+<section class="card" aria-labelledby="set-appearance">
+  <div class="card-head"><h2 id="set-appearance">{{ t("settings-appearance") }}</h2></div>
+  <div class="card-body">
+  <div id="theme-picker" class="segmented" role="group" aria-label="{{ t('settings-appearance') }}">
+    <button type="button" data-theme="system" aria-pressed="false">{{ t("settings-theme-system") }}</button>
+    <button type="button" data-theme="light" aria-pressed="false">{{ t("settings-theme-light") }}</button>
+    <button type="button" data-theme="dark" aria-pressed="false">{{ t("settings-theme-dark") }}</button>
   </div>
   <script>
   (function() {
@@ -200,15 +249,7 @@
     var btns = document.querySelectorAll('#theme-picker button');
     function applyActive() {
       btns.forEach(function(b) {
-        if (b.dataset.theme === current) {
-          b.style.borderColor = 'var(--accent)';
-          b.style.color = 'var(--accent)';
-          b.style.fontWeight = '600';
-        } else {
-          b.style.borderColor = '';
-          b.style.color = '';
-          b.style.fontWeight = '';
-        }
+        b.setAttribute('aria-pressed', b.dataset.theme === current ? 'true' : 'false');
       });
     }
     btns.forEach(function(b) {
@@ -236,7 +277,8 @@
   })();
 
   </script>
-</div>
+  </div>
+</section>
 
 <script>
 // --- Per-day default availability schedule ---
@@ -288,17 +330,27 @@
     return '<select class="' + cls + '" style="padding:0.4rem 0.5rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);color:var(--text);font-family:inherit;font-size:0.85rem;min-width:90px;">' + opts + '</select>';
   }
 
+  var weekStartSelect = document.getElementById('week_start');
+  function firstDisplayDay() {
+    var key = weekStartSelect.value || weekStartSelect.dataset.inherited;
+    return ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].indexOf(key);
+  }
+  weekStartSelect.addEventListener('change', function() {
+    renderSchedule();
+  });
+
   function renderSchedule() {
     container.innerHTML = '';
-    for (var d = 0; d <= 6; d++) {
+    for (var i = 0; i < 7; i++) {
+      var d = (firstDisplayDay() + i) % 7;
       var enabled = !!schedule[d];
       var dayRow = document.createElement('div');
-      dayRow.style.cssText = 'display:flex;align-items:flex-start;gap:0.75rem;padding:0.5rem 0;' + (d < 6 ? 'border-bottom:1px solid var(--border);' : '');
+      dayRow.style.cssText = 'display:flex;align-items:flex-start;gap:0.75rem;padding:0.5rem 0;' + (i < 6 ? 'border-bottom:1px solid var(--border);' : '');
 
       var toggle = document.createElement('input');
       toggle.type = 'checkbox';
       toggle.checked = enabled;
-      toggle.style.cssText = 'accent-color:var(--accent);width:1rem;height:1rem;margin-top:0.3rem;cursor:pointer;flex-shrink:0;';
+      toggle.style.cssText = 'accent-color: var(--ink);width:1rem;height:1rem;margin-top:0.3rem;cursor:pointer;flex-shrink:0;';
       toggle.addEventListener('change', (function(day) {
         return function() {
           if (this.checked) { schedule[day] = [{ start: '09:00', end: '17:00' }]; }
@@ -355,7 +407,10 @@
 
   document.getElementById('copy-to-all-btn').addEventListener('click', function() {
     var source = null;
-    for (var d = 0; d <= 6; d++) { if (schedule[d] && schedule[d].length) { source = d; break; } }
+    for (var i = 0; i < 7; i++) {
+      var d = (firstDisplayDay() + i) % 7;
+      if (schedule[d] && schedule[d].length) { source = d; break; }
+    }
     if (source === null) return;
     var windows = JSON.parse(JSON.stringify(schedule[source]));
     for (var d = 0; d <= 6; d++) { if (schedule[d]) { schedule[d] = JSON.parse(JSON.stringify(windows)); } }
@@ -379,26 +434,6 @@ if (window.location.hash === '#availability') {
   var el = document.getElementById('availability');
   if (el) setTimeout(function() { el.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 100);
 }
-
-// Keep the additional-languages list in sync with the default-language select:
-// the chosen default is always active (checked + locked).
-(function () {
-  var sel = document.getElementById('default_language');
-  var box = document.getElementById('active-languages');
-  if (!sel || !box) return;
-  function sync() {
-    box.querySelectorAll('input[type="checkbox"][data-lang]').forEach(function (cb) {
-      if (cb.getAttribute('data-lang') === sel.value) {
-        cb.checked = true;
-        cb.disabled = true;
-      } else {
-        cb.disabled = false;
-      }
-    });
-  }
-  sel.addEventListener('change', sync);
-  sync();
-})();
 </script>
 <style>
   .i18n-field .i18n-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.4rem; }
@@ -410,7 +445,22 @@ if (window.location.hash === '#availability') {
   .i18n-default-dot { color: var(--accent); margin-left: 3px; }
 </style>
 <script>
+// Agendas.pt: the default language is always offered (checked, locked), and
+// the bio's language tabs switch its panes.
 (function () {
+  var sel = document.getElementById('default_language');
+  var box = document.getElementById('active-languages');
+  if (sel && box) {
+    var sync = function () {
+      box.querySelectorAll('input[type="checkbox"][data-lang]').forEach(function (cb) {
+        var isDefault = cb.getAttribute('data-lang') === sel.value;
+        if (isDefault) cb.checked = true;
+        cb.disabled = isDefault;
+      });
+    };
+    sel.addEventListener('change', sync);
+    sync();
+  }
   document.querySelectorAll('[data-i18n-tabs]').forEach(function (tabs) {
     var field = tabs.closest('.i18n-field');
     if (!field) return;

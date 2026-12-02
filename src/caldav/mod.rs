@@ -1,7 +1,14 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use reqwest::{Client, RequestBuilder};
 use std::net::IpAddr;
 use std::time::Duration;
+
+mod multistatus;
+
+use multistatus::{
+    calendar_home_set, current_user_principal, parse_calendar_list, parse_event_responses,
+    parse_sync_response, propfind_resource_exists,
+};
 
 /// Host portion of Google's CalDAV API. Used to short-circuit the discovery
 /// flow, since Google's PROPFIND responses don't follow RFC 4791 closely
@@ -9,8 +16,13 @@ use std::time::Duration;
 const GOOGLE_CALDAV_HOST: &str = "apidata.googleusercontent.com";
 
 pub enum CaldavAuth {
-    Basic { username: String, password: String },
-    Bearer { access_token: String },
+    Basic {
+        username: String,
+        password: zeroize::Zeroizing<String>,
+    },
+    Bearer {
+        access_token: zeroize::Zeroizing<String>,
+    },
 }
 
 pub struct CaldavClient {
@@ -18,28 +30,152 @@ pub struct CaldavClient {
     base_url: String,
     origin: String,
     auth: CaldavAuth,
+    /// Tests only: treat this client as a Google one and send its Calendar
+    /// API calls to this base instead of googleapis.com.
+    #[cfg(test)]
+    google_api_base: Option<String>,
+}
+
+/// See `CaldavClient::treat_as_google`.
+#[cfg(test)]
+static TEST_GOOGLE_ORIGINS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A calendar answered the sync-collection REPORT (RFC 6578) with "this
+/// report is not supported here" (#468). Carried by the error of
+/// [`CaldavClient::sync_collection`], so the sync can tell it from a failed
+/// delta.
+#[derive(Debug)]
+pub struct DeltaUnsupported {
+    pub status: u16,
+}
+
+impl std::fmt::Display for DeltaUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this calendar does not support sync-collection (HTTP {})",
+            self.status
+        )
+    }
+}
+
+impl std::error::Error for DeltaUnsupported {}
+
+/// How long a calendar that refused sync-collection is not asked again. Long
+/// enough to spare the server a refused request on every sync, short enough
+/// that a refusal that was a passing fault, or a server that gains the
+/// report, is found out within a day.
+const DELTA_UNSUPPORTED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The most calendars remembered. Past it a refusal is simply not
+/// remembered, and the calendar is asked again as before.
+const DELTA_UNSUPPORTED_MAX: usize = 10_000;
+
+/// Calendars (by URL) that refused sync-collection, and when. In memory
+/// only: a restart asks each of them once more.
+static DELTA_UNSUPPORTED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (u16, std::time::Instant)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The status this calendar refused sync-collection with, while remembered.
+fn delta_unsupported(url: &str) -> Option<u16> {
+    let mut refused = DELTA_UNSUPPORTED.lock().unwrap();
+    match refused.get(url) {
+        Some((status, at)) if at.elapsed() < DELTA_UNSUPPORTED_TTL => Some(*status),
+        Some(_) => {
+            refused.remove(url);
+            None
+        }
+        None => None,
+    }
+}
+
+/// Forget the refusals of the server at `base`. The memory is process-wide
+/// and keyed by URL, and a later test's mock server can be handed the port
+/// of an earlier one.
+#[cfg(test)]
+pub(crate) fn forget_delta_unsupported(base: &str) {
+    let origin = reqwest::Url::parse(base)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    DELTA_UNSUPPORTED
+        .lock()
+        .unwrap()
+        .retain(|url, _| !url.starts_with(&origin));
+}
+
+fn remember_delta_unsupported(url: &str, status: u16) {
+    let mut refused = DELTA_UNSUPPORTED.lock().unwrap();
+    if refused.len() >= DELTA_UNSUPPORTED_MAX {
+        refused.retain(|_, (_, at)| at.elapsed() < DELTA_UNSUPPORTED_TTL);
+    }
+    if refused.len() < DELTA_UNSUPPORTED_MAX {
+        refused.insert(url.to_string(), (status, std::time::Instant::now()));
+    }
 }
 
 /// Check if an IP address is in a private/reserved range (SSRF protection).
-fn is_private_ip(ip: &IpAddr) -> bool {
+/// Also used by outgoing booking webhooks (`web::webhooks`).
+///
+/// Anything that is not ordinary public unicast counts as private: an
+/// operator who needs one of these hosts lists it in the private-host
+/// allowlist. IPv6 forms that carry an IPv4 address (mapped, compatible,
+/// NAT64 well-known prefix, 6to4) are judged by that IPv4 address.
+pub(crate) fn is_private_ip(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()          // 127.0.0.0/8
-                || v4.is_private()    // 10/8, 172.16/12, 192.168/16
-                || v4.is_link_local() // 169.254/16
-                || v4.is_unspecified()
-                || v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64 // 100.64/10 (CGNAT)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()       // ::1
-                || v6.is_unspecified() // ::
-                || {
-                    let seg = v6.segments();
-                    seg[0] == 0xfe80 // fe80::/10 link-local
-                        || seg[0] == 0xfc00 || seg[0] == 0xfd00 // fc00::/7 ULA
-                }
-        }
+        IpAddr::V4(v4) => is_private_v4(v4),
+        IpAddr::V6(v6) => is_private_v6(v6),
     }
+}
+
+fn is_private_v4(v4: &std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    a == 0 // 0.0.0.0/8 ("this network", 0.0.0.0 included)
+        || v4.is_loopback() // 127.0.0.0/8
+        || v4.is_private() // 10/8, 172.16/12, 192.168/16
+        || v4.is_link_local() // 169.254/16
+        || (a == 100 && (b & 0xC0) == 64) // 100.64/10 (CGNAT)
+        || (a == 198 && (b & 0xFE) == 18) // 198.18/15 (benchmarking)
+        || v4.is_multicast() // 224/4
+        || a >= 240 // 240/4 reserved, 255.255.255.255 broadcast included
+}
+
+fn is_private_v6(v6: &std::net::Ipv6Addr) -> bool {
+    if v6.is_loopback() || v6.is_unspecified() {
+        return true; // ::1, ::
+    }
+    let seg = v6.segments();
+    // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible) reach that IPv4 host.
+    if let Some(v4) = v6.to_ipv4() {
+        return is_private_v4(&v4);
+    }
+    let embedded = |hi: u16, lo: u16| {
+        std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+    };
+    // ::ffff:0:a.b.c.d (SIIT, IPv4-translated, RFC 2765) reaches that host.
+    if seg[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return is_private_v4(&embedded(seg[6], seg[7]));
+    }
+    // 64:ff9b::/96, the NAT64 well-known prefix: the gateway connects to the
+    // IPv4 address in the last 32 bits.
+    if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return is_private_v4(&embedded(seg[6], seg[7]));
+    }
+    // 64:ff9b:1::/48 is for local NAT64 deployments: not public.
+    if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1 {
+        return true;
+    }
+    // 2002::/16 (6to4) embeds the IPv4 address in bits 16 to 47.
+    if seg[0] == 0x2002 {
+        return is_private_v4(&embedded(seg[1], seg[2]));
+    }
+    (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+        || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local (deprecated)
+        || (seg[0] & 0xff00) == 0xff00 // ff00::/8 multicast
 }
 
 /// Hostnames that are permitted to resolve to private/reserved IPs.
@@ -52,12 +188,6 @@ pub fn private_host_allowlist() -> Vec<String> {
     crate::settings::private_host_allowlist()
 }
 
-/// Whether `host` is in the configured private-host allowlist (case-insensitive).
-fn is_host_allowlisted(host: &str, allowlist: &[String]) -> bool {
-    let host = host.to_ascii_lowercase();
-    allowlist.contains(&host)
-}
-
 /// Validate a CalDAV URL: must be http(s), must not resolve to a private IP.
 ///
 /// Self-hosted deployments (e.g. calrs and Radicale on the same docker network)
@@ -67,12 +197,10 @@ fn is_host_allowlisted(host: &str, allowlist: &[String]) -> bool {
 /// [`crate::settings`] for which one wins. The check stays active for every
 /// other host.
 ///
-/// Limitation: this resolves the hostname once at validation time. A DNS
-/// rebinding attacker who returns a public IP for the initial lookup and a
-/// private IP for the actual HTTP fetch will bypass the guard. Closing this
-/// purely in-process would require inspecting the peer address of the
-/// connected socket on every CalDAV request. The documented mitigation is an
-/// egress firewall (see `docs/src/security.md`).
+/// This is the check at save time, with a readable error. It resolves the
+/// hostname once, so on its own a second DNS answer could differ; the
+/// requests themselves go through `net_guard` (#363), which checks the
+/// addresses again at every connection and connects only to those.
 pub fn validate_caldav_url(url: &str) -> Result<()> {
     let parsed = reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("Invalid URL: {}", url))?;
 
@@ -89,8 +217,8 @@ pub fn validate_caldav_url(url: &str) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("URL has no host"))?;
 
     // Hosts the operator has explicitly opted out of the private-IP check.
-    let allowlist = private_host_allowlist();
-    if is_host_allowlisted(host, &allowlist) {
+    let allowlist = crate::net_guard::Allowlist::fixed(&private_host_allowlist());
+    if allowlist.allows(host) {
         return Ok(());
     }
 
@@ -121,10 +249,13 @@ pub fn validate_caldav_url(url: &str) -> Result<()> {
 
     for addr in &addrs {
         if is_private_ip(&addr.ip()) {
+            // The address stays in the log: this message is shown to
+            // whoever typed the URL, and an internal address is the
+            // admin's business.
+            tracing::warn!(host = %host, ip = %addr.ip(), "URL refused: its host resolves to a private or reserved address");
             bail!(
-                "URL hostname '{}' resolves to a private/reserved IP address ({}). This is not allowed for security reasons.",
-                host,
-                addr.ip()
+                "URL hostname '{}' resolves to a private/reserved IP address. This is not allowed for security reasons.",
+                host
             );
         }
     }
@@ -132,13 +263,77 @@ pub fn validate_caldav_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// The resource name of a CalDAV href, which calrs reads as the event's UID:
+/// `/calendars/alice/default/abc123.ics` gives `abc123`. Returns the name as
+/// written and percent-decoded (Google writes `@` as `%40`, #460); the two are
+/// equal for most servers. `None` for an href with no name.
+pub fn href_uid(href: &str) -> Option<(&str, String)> {
+    let raw = href
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".ics");
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = urlencoding::decode(raw).map_or_else(|_| raw.to_string(), |d| d.into_owned());
+    if decoded.is_empty() {
+        return None;
+    }
+    Some((raw, decoded))
+}
+
 impl CaldavClient {
+    /// Only send Google OAuth credentials to the Calendar API for a Google
+    /// source. Other CalDAV servers (including bearer-auth servers) stay local.
+    pub(crate) fn google_access_token(&self) -> Option<&str> {
+        let url = reqwest::Url::parse(&self.base_url).ok()?;
+        if url.scheme() != "https" || url.host_str() != Some(GOOGLE_CALDAV_HOST) {
+            return None;
+        }
+        match &self.auth {
+            CaldavAuth::Bearer { access_token } => Some(access_token),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// The Calendar API base and token for a Google client, `None` for any
+    /// other server. Booking writes to Google take the Calendar API detour
+    /// in `google_calendar` so Google sends no invitation of its own.
+    pub(crate) fn google_calendar_api(&self) -> Option<(&str, &str)> {
+        #[cfg(test)]
+        if let (Some(base), CaldavAuth::Bearer { access_token }) =
+            (&self.google_api_base, &self.auth)
+        {
+            return Some((base, access_token));
+        }
+        self.google_access_token()
+            .map(|token| (crate::google_meet::CALENDAR_API_BASE, token))
+    }
+
+    /// Tests only: every client built from now on for `origin` (scheme, host
+    /// and port, as `build` computes it) is a Google one whose Calendar API
+    /// lives at `api_base`. Lets a fake Google stand behind clients the code
+    /// under test builds itself (`build_client_for_source`). Each fake listens
+    /// on its own port, so parallel tests do not see each other's entries.
+    #[cfg(test)]
+    pub(crate) fn treat_as_google(origin: &str, api_base: &str) {
+        TEST_GOOGLE_ORIGINS.lock().unwrap().insert(
+            origin.trim_end_matches('/').to_string(),
+            api_base.trim_end_matches('/').to_string(),
+        );
+    }
+
     pub fn new(base_url: &str, username: &str, password: &str) -> Self {
         Self::build(
             base_url,
             CaldavAuth::Basic {
                 username: username.to_string(),
-                password: password.to_string(),
+                password: zeroize::Zeroizing::new(password.to_string()),
             },
         )
     }
@@ -147,16 +342,26 @@ impl CaldavClient {
         Self::build(
             base_url,
             CaldavAuth::Bearer {
-                access_token: access_token.to_string(),
+                access_token: zeroize::Zeroizing::new(access_token.to_string()),
             },
         )
     }
 
     fn build(base_url: &str, auth: CaldavAuth) -> Self {
-        let client = Client::builder()
+        // Guarded resolution (#363): every host this client connects to,
+        // hrefs and redirects included, is checked against the private-host
+        // policy at connection time and connected to at the checked address.
+        let client = crate::net_guard::client_builder()
             .timeout(Duration::from_secs(10))
+            .redirect(crate::net_guard::redirects(
+                10,
+                crate::net_guard::Allowlist::Settings,
+            ))
             .build()
-            .unwrap_or_else(|_| Client::new());
+            // Only fails when the TLS backend cannot start, where
+            // `Client::new()` would panic just the same. No unguarded
+            // fallback.
+            .expect("HTTP client");
 
         let base = base_url.trim_end_matches('/').to_string();
         let origin = reqwest::Url::parse(&base)
@@ -169,17 +374,19 @@ impl CaldavClient {
         Self {
             client,
             base_url: base,
-            origin,
             auth,
+            #[cfg(test)]
+            google_api_base: TEST_GOOGLE_ORIGINS.lock().unwrap().get(&origin).cloned(),
+            origin,
         }
     }
 
     fn apply_auth(&self, builder: RequestBuilder) -> RequestBuilder {
         match &self.auth {
             CaldavAuth::Basic { username, password } => {
-                builder.basic_auth(username, Some(password))
+                builder.basic_auth(username, Some(password.as_str()))
             }
-            CaldavAuth::Bearer { access_token } => builder.bearer_auth(access_token),
+            CaldavAuth::Bearer { access_token } => builder.bearer_auth(access_token.as_str()),
         }
     }
 
@@ -192,12 +399,24 @@ impl CaldavClient {
         }
     }
 
+    /// Start a request, refusing a private or reserved IP literal unless it
+    /// is allowlisted (#363). Host names are checked by the guarded resolver
+    /// when the request connects, but literals never reach it, so the saved
+    /// URL, the hrefs a server returns and the allowlist as it stands now are
+    /// all checked here, at every request.
+    fn request(&self, method: reqwest::Method, url: &str) -> Result<RequestBuilder> {
+        if let Ok(parsed) = reqwest::Url::parse(url) {
+            if crate::net_guard::url_refused(&parsed) {
+                bail!(crate::net_guard::REFUSED);
+            }
+        }
+        Ok(self.client.request(method, url))
+    }
+
     /// Send a PROPFIND request and return the response body
     async fn propfind(&self, url: &str, depth: &str, body: &str) -> Result<String> {
         tracing::debug!(url = %url, depth = %depth, "sending PROPFIND request");
-        let req = self
-            .client
-            .request(reqwest::Method::from_bytes(b"PROPFIND")?, url);
+        let req = self.request(reqwest::Method::from_bytes(b"PROPFIND")?, url)?;
         let resp = self
             .apply_auth(req)
             .header("Content-Type", "application/xml; charset=utf-8")
@@ -206,18 +425,8 @@ impl CaldavClient {
             .send()
             .await?;
 
-        let status = resp.status();
-        tracing::debug!(url = %url, status = %status, "PROPFIND response received");
-
-        if !status.is_success() && status.as_u16() != 207 {
-            // Surface the response body. Servers like Google embed the actual reason
-            // (insufficient scope, API not enabled, etc.) in the body, not the status line.
-            let body = resp.text().await.unwrap_or_default();
-            let snippet: String = body.chars().take(500).collect();
-            bail!("PROPFIND {} returned {}: {}", url, status, snippet);
-        }
-
-        Ok(resp.text().await?)
+        tracing::debug!(url = %url, status = %resp.status(), "PROPFIND response received");
+        multistatus_body(resp, "PROPFIND", url).await
     }
 
     /// Check if the server supports CalDAV.
@@ -230,9 +439,7 @@ impl CaldavClient {
     /// false negatives. A successful principal PROPFIND is unambiguous proof
     /// that the server speaks CalDAV.
     pub async fn check_connection(&self) -> Result<bool> {
-        let req = self
-            .client
-            .request(reqwest::Method::OPTIONS, &self.base_url);
+        let req = self.request(reqwest::Method::OPTIONS, &self.base_url)?;
         let resp = self.apply_auth(req).send().await?;
 
         if !resp.status().is_success() {
@@ -282,13 +489,15 @@ impl CaldavClient {
             "PROPFIND principal response received"
         );
 
-        // Extract href inside <X:current-user-principal><Y:href>...</Y:href></X:current-user-principal>
-        // Uses namespace-agnostic search to handle any prefix (d:, D:, or arbitrary like a:)
-        if let Some(inner) = extract_tag(&text, "d:current-user-principal") {
-            if let Some(href) = extract_tag(&inner, "d:href") {
-                tracing::debug!(principal = %href, "discovered principal URL");
-                return Ok(href);
-            }
+        let (principal, text) = parse_blocking(text, current_user_principal).await;
+        let principal = principal
+            .inspect_err(
+                |_| tracing::debug!(response_body = %text, "unreadable principal response"),
+            )
+            .context("Could not read the principal PROPFIND response")?;
+        if let Some(href) = principal {
+            tracing::debug!(principal = %href, "discovered principal URL");
+            return Ok(href);
         }
 
         tracing::debug!(response_body = %text, "failed to parse principal from response");
@@ -305,13 +514,15 @@ impl CaldavClient {
             "PROPFIND calendar-home response received"
         );
 
-        // Extract href inside <X:calendar-home-set><Y:href>...</Y:href></X:calendar-home-set>
-        // Uses namespace-agnostic search to handle any prefix (cal:, C:, or arbitrary like a:)
-        if let Some(inner) = extract_tag(&text, "cal:calendar-home-set") {
-            if let Some(href) = extract_tag(&inner, "d:href") {
-                tracing::debug!(calendar_home = %href, "discovered calendar-home-set");
-                return Ok(href);
-            }
+        let (home, text) = parse_blocking(text, calendar_home_set).await;
+        let home = home
+            .inspect_err(
+                |_| tracing::debug!(response_body = %text, "unreadable calendar-home-set response"),
+            )
+            .context("Could not read the calendar-home-set PROPFIND response")?;
+        if let Some(href) = home {
+            tracing::debug!(calendar_home = %href, "discovered calendar-home-set");
+            return Ok(href);
         }
 
         tracing::debug!(response_body = %text, "failed to parse calendar-home-set from response");
@@ -322,7 +533,14 @@ impl CaldavClient {
     pub async fn list_calendars(&self, home_url: &str) -> Result<Vec<CalendarInfo>> {
         let url = self.resolve_url(home_url);
         let text = self.propfind(&url, "1", PROPFIND_CALENDARS).await?;
-        let calendars = parse_calendar_list(&text);
+        let (calendars, text) = parse_blocking(text, parse_calendar_list).await;
+        let calendars = calendars
+            .inspect_err(
+                |_| tracing::debug!(response_body = %text, "unreadable calendar list response"),
+            )
+            .with_context(|| {
+                format!("Could not read the calendar list PROPFIND response from {url}")
+            })?;
         tracing::debug!(
             calendar_count = calendars.len(),
             response_len = text.len(),
@@ -335,11 +553,68 @@ impl CaldavClient {
     }
 
     /// PUT an event (iCalendar) to a calendar
+    ///
+    /// On Google, the ATTENDEE and ORGANIZER lines do not go through CalDAV:
+    /// Google ignores `SCHEDULE-AGENT=CLIENT` and would mail its own
+    /// invitation. They are set through the Calendar API with
+    /// `sendUpdates=none` instead (`google_calendar`).
     pub async fn put_event(&self, calendar_href: &str, uid: &str, ics_data: &str) -> Result<()> {
+        if let Some((api_base, token)) = self.google_calendar_api() {
+            let Some(calendar_id) = crate::google_meet::calendar_id_from_caldav_href(calendar_href)
+            else {
+                // No calendar id, so no Calendar API: the attendees cannot be
+                // set silently, and over CalDAV Google would mail them.
+                tracing::warn!(uid = %uid, "google calendar: no calendar id in the collection href, writing the event without attendees");
+                let (host_only, _) = crate::google_calendar::split_scheduling(ics_data);
+                return self.put_event_raw(calendar_href, uid, &host_only).await;
+            };
+            return crate::google_calendar::put_event_without_invitations(
+                self,
+                &crate::google_calendar::EventsApi::new(api_base, token, &calendar_id),
+                calendar_href,
+                uid,
+                ics_data,
+            )
+            .await;
+        }
+        self.put_event_raw(calendar_href, uid, ics_data).await
+    }
+
+    /// On Google, make sure the event `uid` lists the attendees of
+    /// `ics_data` without rewriting it (`google_calendar::ensure_attendees`).
+    /// Nothing to do on any other server.
+    pub(crate) async fn ensure_google_attendees(
+        &self,
+        calendar_href: &str,
+        uid: &str,
+        ics_data: &str,
+    ) -> Result<()> {
+        let Some((api_base, token)) = self.google_calendar_api() else {
+            return Ok(());
+        };
+        let Some(calendar_id) = crate::google_meet::calendar_id_from_caldav_href(calendar_href)
+        else {
+            return Ok(());
+        };
+        crate::google_calendar::ensure_attendees(
+            &crate::google_calendar::EventsApi::new(api_base, token, &calendar_id),
+            uid,
+            ics_data,
+        )
+        .await
+    }
+
+    /// Plain CalDAV PUT of `ics_data`, whatever the server.
+    pub(crate) async fn put_event_raw(
+        &self,
+        calendar_href: &str,
+        uid: &str,
+        ics_data: &str,
+    ) -> Result<()> {
         let href = format!("{}/{}.ics", calendar_href.trim_end_matches('/'), uid);
         let url = self.resolve_url(&href);
 
-        let req = self.client.put(&url);
+        let req = self.request(reqwest::Method::PUT, &url)?;
         let resp = self
             .apply_auth(req)
             .header("Content-Type", "text/calendar; charset=utf-8")
@@ -349,11 +624,47 @@ impl CaldavClient {
 
         let status = resp.status();
         if !status.is_success() && status.as_u16() != 201 && status.as_u16() != 204 {
-            let body = resp.text().await.unwrap_or_default();
-            bail!("PUT {} returned {} — {}", url, status, body);
+            // Read only to tell a Google rate limit or quota (a 403 that
+            // passes) from a refusal for good; the error carries no body.
+            let body = if status.as_u16() == 403 {
+                resp.text().await.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if refused_for_good(status.as_u16(), &body) {
+                return Err(anyhow::Error::new(crate::providers::PermanentRefusal {
+                    summary: status.to_string(),
+                    message: format!("PUT {url} returned {status}"),
+                }));
+            }
+            bail!("PUT {} returned {}", url, status);
         }
 
         Ok(())
+    }
+
+    /// GET one event resource: its iCalendar text, `None` when the server
+    /// says it does not exist (404/410). Any other answer is an error.
+    pub(crate) async fn get_event_raw(
+        &self,
+        calendar_href: &str,
+        uid: &str,
+    ) -> Result<Option<String>> {
+        let href = format!("{}/{}.ics", calendar_href.trim_end_matches('/'), uid);
+        let url = self.resolve_url(&href);
+        let resp = self
+            .apply_auth(self.request(reqwest::Method::GET, &url)?)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 404 | 410) {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            bail!("GET {} returned {}", url, status);
+        }
+        Ok(Some(read_body(resp, MAX_EVENT_BYTES).await?))
     }
 
     /// Check whether an event resource still exists on the server.
@@ -364,31 +675,29 @@ impl CaldavClient {
     /// `Err`, and callers must treat that as "can't tell, do not act."
     ///
     /// Uses HEAD by default; if the server refuses HEAD on resources
-    /// (405 Method Not Allowed, or BlueMind's 501 Not Implemented) falls back
-    /// to PROPFIND depth:0 with an empty prop body, which is universally
-    /// supported.
+    /// (405 Method Not Allowed, BlueMind's 501 Not Implemented, or iCloud's
+    /// 400 Bad Request) falls back to PROPFIND depth:0 with an empty prop
+    /// body, which is universally supported.
     pub async fn event_exists(&self, calendar_href: &str, uid: &str) -> Result<bool> {
         let href = format!("{}/{}.ics", calendar_href.trim_end_matches('/'), uid);
         let url = self.resolve_url(&href);
 
         let resp = self
-            .apply_auth(self.client.head(&url))
+            .apply_auth(self.request(reqwest::Method::HEAD, &url)?)
             .timeout(Duration::from_secs(10))
             .send()
             .await?;
         let status = resp.status();
 
-        if status.as_u16() == 405 || status.as_u16() == 501 {
+        if matches!(status.as_u16(), 400 | 405 | 501) {
             // Fall back to PROPFIND depth:0 with an empty prop request.
             // 405 is the spec'd "method not allowed"; BlueMind answers HEAD
-            // with 501 Not Implemented instead.
+            // with 501 Not Implemented instead, and iCloud with 400 Bad
+            // Request on an event it has just stored.
             let body = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>"#;
             let resp = self
-                .apply_auth(
-                    self.client
-                        .request(reqwest::Method::from_bytes(b"PROPFIND")?, &url),
-                )
+                .apply_auth(self.request(reqwest::Method::from_bytes(b"PROPFIND")?, &url)?)
                 .header("Content-Type", "application/xml; charset=utf-8")
                 .header("Depth", "0")
                 .timeout(Duration::from_secs(10))
@@ -396,7 +705,21 @@ impl CaldavClient {
                 .send()
                 .await?;
             let s = resp.status();
-            if s.is_success() || s.as_u16() == 207 {
+            if s.as_u16() == 207 {
+                // The outer 207 only says the server answered. Whether the
+                // event is there is the resource's own status inside the body.
+                let xml = read_body(resp, crate::xml::MAX_INPUT_BYTES).await?;
+                let (exists, _) =
+                    parse_blocking(xml, |xml| Ok(propfind_resource_exists(xml))).await;
+                return match exists.ok().flatten() {
+                    Some(exists) => Ok(exists),
+                    None => bail!(
+                        "PROPFIND {} returned a multistatus without a usable status",
+                        url
+                    ),
+                };
+            }
+            if s.is_success() {
                 return Ok(true);
             }
             if s.as_u16() == 404 || s.as_u16() == 410 {
@@ -415,17 +738,63 @@ impl CaldavClient {
     }
 
     /// DELETE an event from a calendar
+    ///
+    /// On Google, an event that carries attendees is deleted through the
+    /// Calendar API with `sendUpdates=none`, so Google mails no cancellation
+    /// (calrs sends its own).
     pub async fn delete_event(&self, calendar_href: &str, uid: &str) -> Result<()> {
+        if let Some((api_base, token)) = self.google_calendar_api() {
+            if let Some(calendar_id) =
+                crate::google_meet::calendar_id_from_caldav_href(calendar_href)
+            {
+                return crate::google_calendar::delete_event_without_cancellations(
+                    self,
+                    &crate::google_calendar::EventsApi::new(api_base, token, &calendar_id),
+                    calendar_href,
+                    uid,
+                    crate::google_calendar::DeleteFallback::CalDav,
+                )
+                .await;
+            }
+        }
+        self.delete_event_raw(calendar_href, uid).await
+    }
+
+    /// Delete a copy of a booking that moved elsewhere (#47). Like
+    /// `delete_event`, except that on Google an event with attendees the
+    /// Calendar API cannot delete is left for a later try rather than
+    /// deleted over CalDAV, which would have Google mail a cancellation of
+    /// a meeting that still takes place.
+    pub(crate) async fn release_event(&self, calendar_href: &str, uid: &str) -> Result<()> {
+        if let Some((api_base, token)) = self.google_calendar_api() {
+            if let Some(calendar_id) =
+                crate::google_meet::calendar_id_from_caldav_href(calendar_href)
+            {
+                return crate::google_calendar::delete_event_without_cancellations(
+                    self,
+                    &crate::google_calendar::EventsApi::new(api_base, token, &calendar_id),
+                    calendar_href,
+                    uid,
+                    crate::google_calendar::DeleteFallback::Retry,
+                )
+                .await;
+            }
+        }
+        self.delete_event_raw(calendar_href, uid).await
+    }
+
+    /// Plain CalDAV DELETE, whatever the server.
+    pub(crate) async fn delete_event_raw(&self, calendar_href: &str, uid: &str) -> Result<()> {
         let href = format!("{}/{}.ics", calendar_href.trim_end_matches('/'), uid);
         let url = self.resolve_url(&href);
 
-        let req = self.client.delete(&url);
+        let req = self.request(reqwest::Method::DELETE, &url)?;
         let resp = self.apply_auth(req).send().await?;
 
         let status = resp.status();
-        if !status.is_success() && status.as_u16() != 204 && status.as_u16() != 404 {
-            let body = resp.text().await.unwrap_or_default();
-            bail!("DELETE {} returned {} — {}", url, status, body);
+        // Already gone counts as deleted: 404, or 410 Gone.
+        if !status.is_success() && !matches!(status.as_u16(), 204 | 404 | 410) {
+            bail!("DELETE {} returned {}", url, status);
         }
 
         Ok(())
@@ -436,9 +805,7 @@ impl CaldavClient {
         let url = self.resolve_url(calendar_href);
 
         // Use a longer timeout for event fetches (calendars can be large)
-        let req = self
-            .client
-            .request(reqwest::Method::from_bytes(b"REPORT")?, &url);
+        let req = self.request(reqwest::Method::from_bytes(b"REPORT")?, &url)?;
         let resp = self
             .apply_auth(req)
             .header("Content-Type", "application/xml; charset=utf-8")
@@ -448,22 +815,35 @@ impl CaldavClient {
             .send()
             .await?;
 
-        let text = resp.text().await?;
-        let events = parse_event_responses(&text);
-        Ok(events)
+        let text = multistatus_body(resp, "REPORT", &url).await?;
+        parse_blocking(text, parse_event_responses)
+            .await
+            .0
+            .with_context(|| format!("Could not read the calendar REPORT response from {url}"))
     }
 
     /// Perform a sync-collection REPORT (RFC 6578) to get changes since a sync-token.
     /// If `sync_token` is None, requests an initial sync-token from the server.
     /// Returns changed/added events, deleted hrefs, and the new sync-token.
+    ///
+    /// A calendar that answers 415 or 501 does not have the report at all
+    /// (sabre/dav, so Nextcloud, sends 415 for its generated calendars such
+    /// as Deck boards, #468). The error is then a [`DeltaUnsupported`], and
+    /// the calendar is not asked again for [`DELTA_UNSUPPORTED_TTL`]: the
+    /// same error comes back without a request.
     pub async fn sync_collection(
         &self,
         calendar_href: &str,
         sync_token: Option<&str>,
     ) -> Result<SyncResult> {
         let url = self.resolve_url(calendar_href);
+        if let Some(status) = delta_unsupported(&url) {
+            return Err(DeltaUnsupported { status }.into());
+        }
 
-        let token_value = sync_token.unwrap_or("");
+        // Tokens are stored decoded (the parser decodes entities), so escape
+        // them again.
+        let token_value = xml_escape(sync_token.unwrap_or(""));
         let body = format!(
             r#"<?xml version="1.0" encoding="utf-8"?>
 <d:sync-collection xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
@@ -476,9 +856,7 @@ impl CaldavClient {
             token_value
         );
 
-        let req = self
-            .client
-            .request(reqwest::Method::from_bytes(b"REPORT")?, &url);
+        let req = self.request(reqwest::Method::from_bytes(b"REPORT")?, &url)?;
         let resp = self
             .apply_auth(req)
             .header("Content-Type", "application/xml; charset=utf-8")
@@ -492,12 +870,23 @@ impl CaldavClient {
         if status.as_u16() == 403 || status.as_u16() == 412 || status.as_u16() == 405 {
             bail!("sync-token invalid or not supported (HTTP {})", status);
         }
-        if !status.is_success() && status.as_u16() != 207 {
-            bail!("sync-collection REPORT returned {}", status);
+        if matches!(status.as_u16(), 415 | 501) {
+            tracing::info!(
+                url = %url,
+                status = status.as_u16(),
+                "calendar does not support sync-collection, using full fetches for the next day"
+            );
+            remember_delta_unsupported(&url, status.as_u16());
+            return Err(DeltaUnsupported {
+                status: status.as_u16(),
+            }
+            .into());
         }
-
-        let text = resp.text().await?;
-        Ok(parse_sync_response(&text))
+        let text = multistatus_body(resp, "sync-collection REPORT", &url).await?;
+        parse_blocking(text, parse_sync_response)
+            .await
+            .0
+            .with_context(|| format!("Could not read the sync-collection response from {url}"))
     }
 
     /// Fetch events from a calendar starting from a given UTC datetime.
@@ -528,9 +917,7 @@ impl CaldavClient {
             since_utc
         );
 
-        let req = self
-            .client
-            .request(reqwest::Method::from_bytes(b"REPORT")?, &url);
+        let req = self.request(reqwest::Method::from_bytes(b"REPORT")?, &url)?;
         let resp = self
             .apply_auth(req)
             .header("Content-Type", "application/xml; charset=utf-8")
@@ -540,17 +927,107 @@ impl CaldavClient {
             .send()
             .await?;
 
-        let status = resp.status();
-        let text = resp.text().await?;
-
-        // If the server doesn't support time-range, fall back to full fetch
-        if !status.is_success() {
+        // A server that rejects the time-range filter answers with an error
+        // status: fall back to the unfiltered fetch, which checks its own.
+        if !resp.status().is_success() {
             return self.fetch_events(calendar_href).await;
         }
 
-        let events = parse_event_responses(&text);
-        Ok(events)
+        let text = multistatus_body(resp, "REPORT", &url).await?;
+        parse_blocking(text, parse_event_responses)
+            .await
+            .0
+            .with_context(|| format!("Could not read the calendar REPORT response from {url}"))
     }
+}
+
+/// The body of an answer that must be a multistatus: a PROPFIND, or a
+/// REPORT whose result the sync stores or acts on. Only 207 Multi-Status is
+/// accepted, and 200 OK, which some servers send with the same multistatus
+/// body (the parse then requires one). Any other status is an error, so an
+/// error page, or an empty 5xx body, can never read as an empty calendar.
+///
+/// The error names the status code and reason only, never the body: on a
+/// shared calendar an error page can quote other people's event data, and
+/// the message is stored and shown on the sources page.
+async fn multistatus_body(resp: reqwest::Response, what: &str, url: &str) -> Result<String> {
+    let status = resp.status();
+    if status.as_u16() != 207 && status != reqwest::StatusCode::OK {
+        bail!("{what} {url} returned {status}");
+    }
+    read_body(resp, crate::xml::MAX_INPUT_BYTES).await
+}
+
+/// The most of one event resource ([`CaldavClient::get_event_raw`]) calrs
+/// reads, the same bound as a multistatus reply.
+const MAX_EVENT_BYTES: usize = crate::xml::MAX_INPUT_BYTES;
+
+/// Read a response body as text, refusing one over `cap` bytes as it
+/// arrives rather than after holding all of it: a declared length over the
+/// cap fails before anything is read. Decoded with the charset of the
+/// `Content-Type` (UTF-8 by default), as reqwest's `text()` does.
+pub(crate) async fn read_body(mut resp: reqwest::Response, cap: usize) -> Result<String> {
+    let url = resp.url().to_string();
+    if let Some(len) = resp.content_length() {
+        if len > cap as u64 {
+            bail!("response from {url} is {len} bytes, more than the {cap} calrs reads");
+        }
+    }
+    let encoding = response_encoding(resp.headers());
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > cap {
+            bail!("response from {url} is more than the {cap} bytes calrs reads");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if encoding == encoding_rs::UTF_8 {
+        // The usual case: valid UTF-8 becomes the string without a copy.
+        match String::from_utf8(body) {
+            Ok(text) => return Ok(text),
+            Err(invalid) => body = invalid.into_bytes(),
+        }
+    }
+    let (text, _, _) = encoding.decode(&body);
+    Ok(text.into_owned())
+}
+
+/// Run a parse on the blocking pool: a large document takes real CPU, and
+/// the same runtime serves the booking pages. The text comes back with the
+/// result, for the callers that log it.
+pub(crate) async fn parse_blocking<T, F>(text: String, parse: F) -> (Result<T>, String)
+where
+    T: Send + 'static,
+    F: FnOnce(&str) -> Result<T> + Send + 'static,
+{
+    let task = tokio::task::spawn_blocking(move || {
+        let parsed = parse(&text);
+        (parsed, text)
+    });
+    match task.await {
+        Ok(done) => done,
+        Err(e) => (
+            Err(anyhow::anyhow!("response parser failed: {e}")),
+            String::new(),
+        ),
+    }
+}
+
+/// The encoding named by a `Content-Type` charset parameter, else UTF-8.
+fn response_encoding(headers: &reqwest::header::HeaderMap) -> &'static encoding_rs::Encoding {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value.split(';').skip(1).find_map(|param| {
+                let (name, label) = param.split_once('=')?;
+                name.trim()
+                    .eq_ignore_ascii_case("charset")
+                    .then(|| label.trim().trim_matches('"'))
+            })
+        })
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8)
 }
 
 #[derive(Debug, Clone)]
@@ -567,6 +1044,10 @@ pub struct SyncResult {
     pub new_sync_token: Option<String>,
     pub changed: Vec<RawEvent>,
     pub deleted_hrefs: Vec<String>,
+    /// The server stopped before reporting every change (RFC 6578 section
+    /// 3.6, a 507 on the collection itself): `new_sync_token` is where it
+    /// stopped, and more changes follow from there.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -575,336 +1056,11 @@ pub struct RawEvent {
     pub ical_data: String,
 }
 
-/// Detect a `calendar` resourcetype element with any (or no) namespace prefix.
-///
-/// Matches `<cal:calendar/>`, `<C:calendar/>`, `<C:calendar />` (Radicale emits a
-/// space before the self-closing slash), unprefixed `<calendar xmlns="…">`, and
-/// the open form `<C:calendar>`. It must NOT match longer local names that merely
-/// start with `calendar` (`calendar-color`, `calendar-data`,
-/// `supported-calendar-component-set`) nor `addressbook` collections, so we
-/// require the element's local name to end exactly after `calendar`.
-fn has_calendar_resourcetype(block: &str) -> bool {
-    const NAME: &str = "calendar";
-    let mut from = 0;
-    while let Some(rel) = block[from..].find(NAME) {
-        let start = from + rel;
-        let end = start + NAME.len();
-        from = end;
-
-        // The character after the local name must terminate it: a self-closing
-        // slash, the tag's closing '>', or whitespace before attributes. A '-'
-        // (or anything else) means a longer name like "calendar-color".
-        let terminates = matches!(block[end..].chars().next(), Some('/') | Some('>'))
-            || block[end..].chars().next().is_some_and(char::is_whitespace);
-        if !terminates {
-            continue;
-        }
-
-        // The text before "calendar" must open an element: '<' directly
-        // (unprefixed) or "<prefix:" (namespaced).
-        let before = &block[..start];
-        if before.ends_with('<') {
-            return true;
-        }
-        if let Some(prefix) = before.strip_suffix(':') {
-            let trimmed = prefix.trim_end_matches(|c: char| {
-                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
-            });
-            if trimmed.len() < prefix.len() && trimmed.ends_with('<') {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
-    let mut calendars = Vec::new();
-    for response_block in split_responses(xml) {
-        // Only include actual calendar collections (resourcetype contains a
-        // `calendar` element), skipping plain collections and addressbooks.
-        if !has_calendar_resourcetype(response_block) {
-            continue;
-        }
-        let href = extract_tag(response_block, "d:href").unwrap_or_default();
-        if href.is_empty() {
-            continue;
-        }
-        let display_name = extract_tag(response_block, "d:displayname");
-        let color = extract_tag(response_block, "aic:calendar-color")
-            .or_else(|| extract_tag(response_block, "x1:calendar-color"));
-        let ctag = extract_tag(response_block, "cso:getctag")
-            .or_else(|| extract_tag(response_block, "cs:getctag"));
-        let sync_token = extract_tag(response_block, "d:sync-token");
-        calendars.push(CalendarInfo {
-            href,
-            display_name,
-            color,
-            ctag,
-            sync_token,
-        });
-    }
-    calendars
-}
-
-fn parse_sync_response(xml: &str) -> SyncResult {
-    let mut changed = Vec::new();
-    let mut deleted_hrefs = Vec::new();
-
-    // Extract the new sync-token from the multistatus envelope (outside response blocks)
-    let new_sync_token = extract_tag(xml, "d:sync-token");
-
-    for response_block in split_responses(xml) {
-        let href = extract_tag(response_block, "d:href").unwrap_or_default();
-        if href.is_empty() {
-            continue;
-        }
-
-        // A `<d:response>` element carries the resource's status in one of two ways
-        // (RFC 4918 §9.1, mutually exclusive):
-        //   1. A direct child `<d:status>` element  — the resource-level status
-        //      (e.g. `404 Not Found` for a deletion in a sync-collection delta).
-        //   2. One or more `<d:propstat>` elements, each with its OWN `<d:status>`
-        //      describing which requested properties were found vs missing on the
-        //      (still-existing) resource.
-        //
-        // The status check below must only look at case (1). Looking at the first
-        // `<d:status>` tag anywhere in the response block misreads a property-level
-        // 404 — for example, a propstat reporting that `<d:getetag>` was not
-        // returned — as if the whole resource had been deleted. That mis-classification
-        // wrongly cancelled live customer bookings in production on 2026-05-14.
-        // Strip `<d:propstat>` subtrees before the status lookup so only the
-        // resource-level status is considered.
-        let stripped = strip_propstat_blocks(response_block);
-        if let Some(status) = extract_tag(&stripped, "d:status") {
-            if status.contains("404") || status.contains("410") {
-                deleted_hrefs.push(href);
-                continue;
-            }
-        }
-
-        // Otherwise it's an addition/modification — extract calendar data from
-        // the original (un-stripped) block, since calendar-data lives inside a
-        // propstat by definition.
-        let ical_data = extract_tag(response_block, "cal:calendar-data")
-            .or_else(|| extract_tag(response_block, "c:calendar-data"))
-            .unwrap_or_default();
-        if !ical_data.is_empty() {
-            changed.push(RawEvent { href, ical_data });
-        }
-    }
-
-    SyncResult {
-        new_sync_token,
-        changed,
-        deleted_hrefs,
-    }
-}
-
-/// Remove every `<propstat>…</propstat>` subtree from a WebDAV response fragment.
-///
-/// Used by `parse_sync_response` to isolate the resource-level `<d:status>` from
-/// any property-level statuses nested inside propstat elements. Handles the three
-/// namespace-prefix patterns seen in the wild for the DAV: namespace: `d:`, `D:`,
-/// and unprefixed. Tolerates malformed XML (leaves any unmatched open tag in
-/// place) rather than failing.
-fn strip_propstat_blocks(s: &str) -> String {
-    let mut result = s.to_string();
-    for (open_prefix, close_tag) in &[
-        ("<d:propstat", "</d:propstat>"),
-        ("<D:propstat", "</D:propstat>"),
-        ("<propstat", "</propstat>"),
-    ] {
-        let mut search_from = 0;
-        while let Some(rel_start) = result[search_from..].find(open_prefix) {
-            let abs_start = search_from + rel_start;
-            // Confirm we matched the real tag and not a longer name like
-            // `<propstats>` — the next byte must be `>` or whitespace.
-            let after = result
-                .as_bytes()
-                .get(abs_start + open_prefix.len())
-                .copied();
-            if !matches!(
-                after,
-                Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
-            ) {
-                // Not a propstat element. Advance past this prefix and continue.
-                search_from = abs_start + open_prefix.len();
-                continue;
-            }
-            let Some(rel_close) = result[abs_start..].find(close_tag) else {
-                // Malformed: open tag without close. Stop processing this prefix.
-                break;
-            };
-            let end = abs_start + rel_close + close_tag.len();
-            result.replace_range(abs_start..end, "");
-            // Continue searching from where the block used to start.
-            search_from = abs_start;
-        }
-    }
-    result
-}
-
-fn parse_event_responses(xml: &str) -> Vec<RawEvent> {
-    let mut events = Vec::new();
-    for response_block in split_responses(xml) {
-        let href = extract_tag(response_block, "d:href").unwrap_or_default();
-        let ical_data = extract_tag(response_block, "cal:calendar-data")
-            .or_else(|| extract_tag(response_block, "c:calendar-data"))
-            .unwrap_or_default();
-        if !ical_data.is_empty() {
-            events.push(RawEvent { href, ical_data });
-        }
-    }
-    events
-}
-
-/// Split a multistatus XML response into individual response blocks.
-/// Handles multiple namespace prefixes: `<d:response>`, `<D:response>`, `<response>`,
-/// and any arbitrary prefix (e.g. `<a:response>`).
-fn split_responses(xml: &str) -> Vec<&str> {
-    // Try common response tag patterns first
-    for open_tag in &["<d:response>", "<D:response>", "<response>", "<response "] {
-        let blocks: Vec<&str> = xml.split(open_tag).skip(1).collect();
-        if !blocks.is_empty() {
-            return blocks;
-        }
-    }
-    // Fallback: search for any prefix on "response>" (e.g. "<a:response>")
-    // Find the first occurrence to determine the prefix, then split on it
-    if let Some(idx) = xml.find(":response>") {
-        // Walk back to find '<'
-        let before = &xml[..idx];
-        if let Some(lt) = before.rfind('<') {
-            let open_tag = &xml[lt..idx + ":response>".len()];
-            let blocks: Vec<&str> = xml.split(open_tag).skip(1).collect();
-            if !blocks.is_empty() {
-                return blocks;
-            }
-        }
-    }
-    Vec::new()
-}
-
-/// Known namespace prefix aliases for CalDAV servers.
-/// Maps canonical prefixes to alternatives seen in the wild.
-const PREFIX_ALIASES: &[(&str, &[&str])] = &[
-    ("d", &["D"]),                 // DAV: namespace
-    ("cal", &["C", "CAL"]),        // CalDAV namespace (SOGo uses C:)
-    ("c", &["C", "cal"]),          // CalDAV namespace (alternate)
-    ("cso", &["cs", "CSO", "CS"]), // Calendar Server namespace
-    ("aic", &["x1", "AIC"]),       // Apple iCal namespace
-];
-
-/// Extract the text content of an XML tag, trying multiple namespace prefix variants.
-/// For example, `extract_tag(xml, "d:href")` will also try `D:href` and `href` (unprefixed).
-fn extract_tag(xml: &str, tag: &str) -> Option<String> {
-    // Build list of variants: original, aliases, unprefixed
-    let mut variants = vec![tag.to_string()];
-    if let Some(colon) = tag.find(':') {
-        let prefix = &tag[..colon];
-        let local = &tag[colon + 1..];
-
-        // Add known aliases
-        for &(canonical, aliases) in PREFIX_ALIASES {
-            if prefix.eq_ignore_ascii_case(canonical) {
-                for alias in aliases {
-                    variants.push(format!("{}:{}", alias, local));
-                }
-                break;
-            }
-        }
-
-        // Swap case as fallback: d:href -> D:href, D:href -> d:href
-        let alt_prefix = if prefix.chars().all(|c| c.is_lowercase()) {
-            prefix.to_uppercase()
-        } else {
-            prefix.to_lowercase()
-        };
-        let swapped = format!("{}:{}", alt_prefix, local);
-        if !variants.contains(&swapped) {
-            variants.push(swapped);
-        }
-
-        // Also try unprefixed (default namespace)
-        variants.push(local.to_string());
-    }
-
-    for variant in &variants {
-        if let Some(result) = extract_tag_exact(xml, variant) {
-            return Some(result);
-        }
-    }
-
-    // Final fallback: search for any prefix with this local name (handles arbitrary prefixes like SOGo's "a:")
-    if let Some(colon) = tag.find(':') {
-        let local = &tag[colon + 1..];
-        if let Some(result) = extract_tag_any_prefix(xml, local) {
-            return Some(result);
-        }
-    }
-
-    None
-}
-
-fn extract_tag_exact(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{}", tag);
-    let close = format!("</{}>", tag);
-    if let Some(start) = xml.find(&open) {
-        // Skip past any attributes on the opening tag (e.g. <aic:calendar-color symbolic-color="custom">)
-        let after_open = &xml[start + open.len()..];
-        let content_start = if after_open.starts_with('>') {
-            start + open.len() + 1
-        } else {
-            start + open.len() + after_open.find('>')? + 1
-        };
-        if let Some(end) = xml[content_start..].find(&close) {
-            let value = xml[content_start..content_start + end].trim().to_string();
-            if !value.is_empty() {
-                return Some(value);
-            }
-        }
-    }
-    None
-}
-
-/// Search for a tag by its local name with any (or no) namespace prefix.
-/// For example, `extract_tag_any_prefix(xml, "calendar-home-set")` will match
-/// `<a:calendar-home-set>`, `<xyz:calendar-home-set>`, or `<calendar-home-set>`.
-fn extract_tag_any_prefix(xml: &str, local_name: &str) -> Option<String> {
-    // Pattern: find any occurrence of ":local_name" preceded by "<" and a short prefix,
-    // or the tag without a prefix
-    let search = format!(":{}", local_name);
-    let mut pos = 0;
-    while pos < xml.len() {
-        // Look for ":local_name" or "<local_name"
-        if let Some(colon_pos) = xml[pos..].find(&search) {
-            let abs_colon = pos + colon_pos;
-            // Walk backwards to find the "<" and extract the prefix
-            let mut lt_pos = abs_colon;
-            while lt_pos > 0 && xml.as_bytes()[lt_pos - 1] != b'<' {
-                lt_pos -= 1;
-            }
-            if lt_pos > 0 {
-                lt_pos -= 1; // point to '<'
-                let full_tag = &xml[lt_pos + 1..abs_colon + 1 + local_name.len()];
-                // Verify the prefix is a simple XML name (letters/digits, typically 1-3 chars)
-                let prefix_part = &xml[lt_pos + 1..abs_colon];
-                if !prefix_part.is_empty()
-                    && prefix_part.len() <= 10
-                    && prefix_part.chars().all(|c| c.is_alphanumeric() || c == '_')
-                {
-                    if let Some(result) = extract_tag_exact(xml, full_tag) {
-                        return Some(result);
-                    }
-                }
-            }
-            pos = abs_colon + 1;
-        } else {
-            break;
-        }
-    }
-    None
+/// Escape text for use as XML element content.
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 // --- XML Templates ---
@@ -947,164 +1103,398 @@ const REPORT_CALENDAR_DATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   </c:filter>
 </c:calendar-query>"#;
 
+/// The reasons Google gives with a 403 that pass with time: rate limits and
+/// quotas.
+const GOOGLE_TRANSIENT_403: [&str; 4] = [
+    "rateLimitExceeded",
+    "userRateLimitExceeded",
+    "quotaExceeded",
+    "dailyLimitExceeded",
+];
+
+/// Whether a refused PUT will be refused again on a retry (#47): the
+/// calendar is gone (404), does not take writes (405), or forbids them
+/// (403). Google answers its rate limits and quotas with a 403 too, which
+/// pass.
+pub(crate) fn refused_for_good(status: u16, body: &str) -> bool {
+    match status {
+        404 | 405 => true,
+        403 => !GOOGLE_TRANSIENT_403
+            .iter()
+            .any(|reason| body.contains(reason)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // --- extract_tag ---
-
     #[test]
-    fn extract_simple_tag() {
-        let xml = "<d:href>/principals/users/alice/</d:href>";
+    fn href_uid_decodes_the_resource_name() {
         assert_eq!(
-            extract_tag(xml, "d:href"),
-            Some("/principals/users/alice/".to_string())
+            href_uid("/caldav/v2/me/events/abc%40google.com.ics"),
+            Some(("abc%40google.com", "abc@google.com".to_string()))
         );
-    }
-
-    #[test]
-    fn extract_tag_with_attributes() {
-        let xml = r#"<aic:calendar-color symbolic-color="custom">#1F6BFF</aic:calendar-color>"#;
         assert_eq!(
-            extract_tag(xml, "aic:calendar-color"),
-            Some("#1F6BFF".to_string())
+            href_uid("/calendars/alice/default/abc123.ics"),
+            Some(("abc123", "abc123".to_string()))
         );
+        // A plus sign is not a space in a path.
+        assert_eq!(href_uid("/c/a+b.ics"), Some(("a+b", "a+b".to_string())));
+        // Not valid percent-encoding: kept as written.
+        assert_eq!(href_uid("/c/100%.ics"), Some(("100%", "100%".to_string())));
+        assert_eq!(href_uid("/c/"), None);
+        assert_eq!(href_uid("/c/.ics"), None);
     }
 
-    #[test]
-    fn extract_tag_not_found() {
-        let xml = "<d:href>/path/</d:href>";
-        assert_eq!(extract_tag(xml, "d:displayname"), None);
+    // --- HTTP status and body checks (#325) ---
+
+    /// One response carrying everything the four sync calls read: a calendar
+    /// resourcetype for the listing, calendar data for the REPORTs, and a
+    /// sync token.
+    const MULTISTATUS: &str = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/cal/e.ics</d:href><d:propstat><d:prop><d:resourcetype><c:calendar/></d:resourcetype><c:calendar-data>BEGIN:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:sync-token>t2</d:sync-token></d:multistatus>"#;
+
+    /// A server answering every request with what `reply` returns for its
+    /// method and body: (status, content type, body).
+    async fn serve<F>(reply: F) -> String
+    where
+        F: Fn(&str, &str) -> (u16, &'static str, Vec<u8>) + Clone + Send + Sync + 'static,
+    {
+        use axum::http::{header, Method, StatusCode};
+        let app = axum::Router::new().fallback(move |method: Method, body: String| {
+            let reply = reply.clone();
+            async move {
+                let (status, content_type, bytes) = reply(method.as_str(), &body);
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    [(header::CONTENT_TYPE, content_type)],
+                    bytes,
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://127.0.0.1:{port}/dav/")
     }
 
-    #[test]
-    fn extract_tag_empty_content() {
-        let xml = "<d:displayname></d:displayname>";
-        assert_eq!(extract_tag(xml, "d:displayname"), None);
+    /// A server answering one request with a chunked 207 (no length known
+    /// up front), with the extra `headers` lines.
+    async fn serve_chunked(headers: &'static str, chunks: Vec<Vec<u8>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let mut out = format!(
+                "HTTP/1.1 207 Multi-Status\r\n{headers}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            for chunk in chunks {
+                out.extend(format!("{:x}\r\n", chunk.len()).bytes());
+                out.extend(chunk);
+                out.extend(b"\r\n");
+            }
+            out.extend(b"0\r\n\r\n");
+            let _ = socket.write_all(&out).await;
+        });
+        format!("http://127.0.0.1:{port}/")
     }
 
-    #[test]
-    fn extract_tag_whitespace_content() {
-        let xml = "<d:displayname>  My Calendar  </d:displayname>";
-        assert_eq!(
-            extract_tag(xml, "d:displayname"),
-            Some("My Calendar".to_string())
-        );
+    async fn get(url: &str) -> reqwest::Response {
+        reqwest::Client::new().get(url).send().await.unwrap()
     }
 
-    #[test]
-    fn extract_tag_nested() {
-        let xml = "<d:current-user-principal><d:href>/principals/alice/</d:href></d:current-user-principal>";
-        // Searching for d:href within the principal block
-        assert_eq!(
-            extract_tag(xml, "d:href"),
-            Some("/principals/alice/".to_string())
-        );
+    #[tokio::test]
+    async fn error_statuses_fail_every_call_the_sync_acts_on() {
+        let cases: [(u16, &'static str, &'static str); 3] = [
+            (500, "text/plain", ""),
+            (
+                503,
+                "text/html",
+                "<html><body><h1>503 Service Unavailable</h1><p>Back soon</p></body></html>",
+            ),
+            (403, "application/xml", ""),
+        ];
+        for (status, content_type, body) in cases {
+            let base = serve(move |_, _| (status, content_type, body.as_bytes().to_vec())).await;
+            let client = CaldavClient::new(&base, "u", "p");
+            let code = status.to_string();
+            let errors = [
+                client.list_calendars("/dav/").await.map(|_| ()),
+                client.fetch_events("/dav/cal/").await.map(|_| ()),
+                client
+                    .fetch_events_since("/dav/cal/", "20260101T000000Z")
+                    .await
+                    .map(|_| ()),
+                client
+                    .sync_collection("/dav/cal/", Some("t1"))
+                    .await
+                    .map(|_| ()),
+                client.sync_collection("/dav/cal/", None).await.map(|_| ()),
+                client.discover_principal().await.map(|_| ()),
+            ];
+            for (n, result) in errors.into_iter().enumerate() {
+                let err = format!("{:#}", result.unwrap_err());
+                assert!(err.contains(&code), "call {n} on {status}: {err}");
+            }
+        }
+        // The body never reaches the message: on a shared calendar an error
+        // page can quote other people's events, and the message is stored.
+        let base = serve(|_, _| {
+            (
+                503,
+                "text/html",
+                b"<p>SUMMARY:Alice - medical appointment</p>".to_vec(),
+            )
+        })
+        .await;
+        let client = CaldavClient::new(&base, "u", "p");
+        let errors = [
+            client.fetch_events("/dav/cal/").await.map(|_| ()),
+            client.list_calendars("/dav/").await.map(|_| ()),
+            client.put_event("/dav/cal/", "x", "BEGIN:VCALENDAR").await,
+            client.delete_event("/dav/cal/", "x").await,
+        ];
+        for result in errors {
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("503 Service Unavailable"), "{err}");
+            assert!(!err.contains("Alice"), "{err}");
+        }
     }
 
-    // --- extract_tag case variants (SOGo uses D: and C:) ---
+    /// #468: Nextcloud answers 415 to sync-collection on its generated
+    /// calendars (Deck boards). The calendar is asked once, then left alone.
+    #[tokio::test]
+    async fn a_calendar_without_sync_collection_is_asked_once() {
+        for status in [415u16, 501] {
+            let deltas = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = deltas.clone();
+            let base = serve(move |_, body| {
+                if body.contains("sync-collection") {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (status, "text/plain", Vec::new())
+                } else {
+                    (207, "application/xml", MULTISTATUS.as_bytes().to_vec())
+                }
+            })
+            .await;
+            let client = CaldavClient::new(&base, "u", "p");
+            // With a token and without (the probe for a first token), and
+            // from another client of the same calendar.
+            for token in [Some("t1"), None, Some("t1")] {
+                let err = client
+                    .sync_collection("/dav/cal/", token)
+                    .await
+                    .unwrap_err();
+                let refusal = err.downcast_ref::<DeltaUnsupported>().expect("typed");
+                assert_eq!(refusal.status, status);
+            }
+            let other = CaldavClient::new(&base, "u2", "p2");
+            assert!(other.sync_collection("/dav/cal/", None).await.is_err());
+            assert_eq!(deltas.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    #[test]
-    fn extract_tag_uppercase_dav_prefix() {
-        let xml = "<D:href>/principals/users/alice/</D:href>";
-        assert_eq!(
-            extract_tag(xml, "d:href"),
-            Some("/principals/users/alice/".to_string())
-        );
+            // Another calendar of the same server is still asked, and the
+            // full fetch of the refused one is untouched.
+            assert!(client.sync_collection("/dav/other/", None).await.is_err());
+            assert_eq!(deltas.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(client.fetch_events("/dav/cal/").await.unwrap().len(), 1);
+            forget_delta_unsupported(&base);
+            assert_eq!(delta_unsupported(&format!("{base}cal/")), None);
+        }
     }
 
-    #[test]
-    fn extract_tag_uppercase_caldav_prefix() {
-        let xml = "<C:calendar-home-set><D:href>/cal/home/</D:href></C:calendar-home-set>";
-        assert_eq!(
-            extract_tag(xml, "cal:calendar-home-set"),
-            Some("<D:href>/cal/home/</D:href>".to_string())
-        );
+    /// A refusal is forgotten after a day, so a passing fault or a server
+    /// that gains the report is found out.
+    #[tokio::test]
+    async fn a_refused_sync_collection_is_asked_again_after_a_day() {
+        let url = "http://delta-ttl.invalid/dav/cal/";
+        remember_delta_unsupported(url, 415);
+        assert_eq!(delta_unsupported(url), Some(415));
+        let Some(long_ago) =
+            std::time::Instant::now().checked_sub(DELTA_UNSUPPORTED_TTL + Duration::from_secs(1))
+        else {
+            // A machine up for less than a day cannot represent it.
+            return;
+        };
+        DELTA_UNSUPPORTED
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), (415, long_ago));
+        assert_eq!(delta_unsupported(url), None);
+        assert!(!DELTA_UNSUPPORTED.lock().unwrap().contains_key(url));
     }
 
-    #[test]
-    fn extract_tag_unprefixed() {
-        let xml = "<href>/dav/principals/user/</href>";
-        assert_eq!(
-            extract_tag(xml, "d:href"),
-            Some("/dav/principals/user/".to_string())
-        );
+    /// The statuses that mean "token invalid" are not remembered: the next
+    /// sync asks again.
+    #[tokio::test]
+    async fn an_invalid_token_is_not_remembered_as_unsupported() {
+        for status in [403u16, 405, 412, 500] {
+            let deltas = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = deltas.clone();
+            let base = serve(move |_, _| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (status, "text/plain", Vec::new())
+            })
+            .await;
+            let client = CaldavClient::new(&base, "u", "p");
+            for _ in 0..2 {
+                let err = client
+                    .sync_collection("/dav/cal/", Some("t"))
+                    .await
+                    .unwrap_err();
+                assert!(!err.is::<DeltaUnsupported>(), "{status}: {err}");
+            }
+            assert_eq!(deltas.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
     }
 
-    // --- extract_tag arbitrary prefix (SOGo uses a: for CalDAV namespace) ---
-
-    #[test]
-    fn extract_tag_arbitrary_prefix() {
-        let xml = r#"<a:calendar-home-set><D:href xmlns:D="DAV:">/SOGo/dav/user/Calendar/</D:href></a:calendar-home-set>"#;
-        assert_eq!(
-            extract_tag(xml, "cal:calendar-home-set"),
-            Some(r#"<D:href xmlns:D="DAV:">/SOGo/dav/user/Calendar/</D:href>"#.to_string())
-        );
+    #[tokio::test]
+    async fn multistatus_answers_are_read_under_207_and_200() {
+        for status in [207, 200] {
+            let base =
+                serve(move |_, _| (status, "application/xml", MULTISTATUS.as_bytes().to_vec()))
+                    .await;
+            let client = CaldavClient::new(&base, "u", "p");
+            assert_eq!(client.list_calendars("/dav/").await.unwrap().len(), 1);
+            assert_eq!(client.fetch_events("/dav/cal/").await.unwrap().len(), 1);
+            let since = client
+                .fetch_events_since("/dav/cal/", "20260101T000000Z")
+                .await
+                .unwrap();
+            assert_eq!(since[0].ical_data, "BEGIN:VCALENDAR");
+            let delta = client
+                .sync_collection("/dav/cal/", Some("t1"))
+                .await
+                .unwrap();
+            assert_eq!(delta.new_sync_token.as_deref(), Some("t2"));
+        }
     }
 
-    #[test]
-    fn extract_tag_sogo_calendar_home_full_flow() {
-        // Real SOGo response from issue #15
-        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
-<D:multistatus xmlns:D="DAV:" xmlns:a="urn:ietf:params:xml:ns:caldav"><D:response><D:href>/SOGo/dav/guess.who@echirolles.fr/</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><a:calendar-home-set><D:href xmlns:D="DAV:">/SOGo/dav/guess.who@echirolles.fr/Calendar/</D:href></a:calendar-home-set></D:prop></D:propstat></D:response></D:multistatus>"#;
-        // extract_tag should find calendar-home-set even with a: prefix
-        let inner = extract_tag(xml, "cal:calendar-home-set").unwrap();
-        let href = extract_tag(&inner, "d:href").unwrap();
-        assert_eq!(href, "/SOGo/dav/guess.who@echirolles.fr/Calendar/");
+    #[tokio::test]
+    async fn empty_or_unexpected_success_answers_are_errors() {
+        for (status, body) in [
+            (207, ""),
+            (200, ""),
+            (200, "<html><body/></html>"),
+            (204, ""),
+        ] {
+            let base =
+                serve(move |_, _| (status, "application/xml", body.as_bytes().to_vec())).await;
+            let client = CaldavClient::new(&base, "u", "p");
+            assert!(
+                client.fetch_events("/dav/cal/").await.is_err(),
+                "{status} {body:?}"
+            );
+            assert!(client.list_calendars("/dav/").await.is_err());
+            assert!(client
+                .sync_collection("/dav/cal/", Some("t"))
+                .await
+                .is_err());
+        }
     }
 
-    // --- split_responses ---
+    #[tokio::test]
+    async fn a_rejected_time_range_still_falls_back_to_the_full_fetch() {
+        let base = serve(|method, body| {
+            if method == "REPORT" && body.contains("time-range") {
+                (400, "text/plain", b"time-range not supported".to_vec())
+            } else {
+                (207, "application/xml", MULTISTATUS.as_bytes().to_vec())
+            }
+        })
+        .await;
+        let client = CaldavClient::new(&base, "u", "p");
+        let events = client
+            .fetch_events_since("/dav/cal/", "20260101T000000Z")
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
 
-    #[test]
-    fn split_responses_uppercase() {
-        let xml = r#"<D:multistatus><D:response><D:href>/a</D:href></D:response><D:response><D:href>/b</D:href></D:response></D:multistatus>"#;
-        let blocks = split_responses(xml);
-        assert_eq!(blocks.len(), 2);
+        // The fallback checks its own status.
+        let base = serve(|method, body| {
+            if method == "REPORT" && body.contains("time-range") {
+                (400, "text/plain", Vec::new())
+            } else {
+                (500, "text/plain", Vec::new())
+            }
+        })
+        .await;
+        let err = CaldavClient::new(&base, "u", "p")
+            .fetch_events_since("/dav/cal/", "20260101T000000Z")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("500"), "{err}");
     }
 
-    // --- parse_calendar_list with uppercase prefixes (SOGo) ---
-
-    #[test]
-    fn parse_calendars_sogo_uppercase() {
-        let xml = r#"
-<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
-  <D:response>
-    <D:href>/SOGo/dav/user/Calendar/personal/</D:href>
-    <D:propstat><D:prop>
-      <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
-      <D:displayname>Personal Calendar</D:displayname>
-    </D:prop></D:propstat>
-  </D:response>
-  <D:response>
-    <D:href>/SOGo/dav/user/Calendar/</D:href>
-    <D:propstat><D:prop>
-      <D:resourcetype><D:collection/></D:resourcetype>
-    </D:prop></D:propstat>
-  </D:response>
-</D:multistatus>"#;
-
-        let cals = parse_calendar_list(xml);
-        assert_eq!(cals.len(), 1);
-        assert_eq!(cals[0].href, "/SOGo/dav/user/Calendar/personal/");
-        assert_eq!(cals[0].display_name, Some("Personal Calendar".to_string()));
+    #[tokio::test]
+    async fn a_rejected_sync_token_still_reads_as_unsupported() {
+        for status in [403, 405, 412] {
+            let base = serve(move |_, _| (status, "application/xml", Vec::new())).await;
+            let err = CaldavClient::new(&base, "u", "p")
+                .sync_collection("/dav/cal/", Some("old"))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("sync-token invalid or not supported"), "{err}");
+        }
     }
 
-    #[test]
-    fn parse_calendars_sogo_unprefixed_xmlns() {
-        // SoGo uses unprefixed <calendar xmlns="urn:ietf:params:xml:ns:caldav"/> instead of <C:calendar/>
-        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
-<D:multistatus xmlns:D="DAV:" xmlns:b="http://calendarserver.org/ns/" xmlns:a="http://apple.com/ns/ical/"><D:response><D:href>/SOGo/dav/user@example.com/Calendar/</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:resourcetype><D:collection/></D:resourcetype><D:displayname>Calendar</D:displayname></D:prop></D:propstat></D:response><D:response><D:href>/SOGo/dav/user@example.com/Calendar/personal/</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:resourcetype><D:collection/><calendar xmlns="urn:ietf:params:xml:ns:caldav"/><vevent-collection xmlns="http://groupdav.org/"/><vtodo-collection xmlns="http://groupdav.org/"/><schedule-outbox xmlns="urn:ietf:params:xml:ns:caldav"/></D:resourcetype><D:displayname>Personal Calendar</D:displayname><a:calendar-color>#AAAAAAFF</a:calendar-color><b:getctag>-1</b:getctag><D:sync-token>-1</D:sync-token></D:prop></D:propstat></D:response></D:multistatus>"#;
+    #[tokio::test]
+    async fn bodies_over_the_cap_are_refused_as_they_arrive() {
+        // A declared length over the cap fails before the body is read.
+        let base = serve(|_, _| (207, "application/xml", vec![b'x'; 2000])).await;
+        let err = read_body(get(&base).await, 1000)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2000 bytes"), "{err}");
+        assert_eq!(read_body(get(&base).await, 2000).await.unwrap().len(), 2000);
 
-        let cals = parse_calendar_list(xml);
-        assert_eq!(cals.len(), 1);
-        assert_eq!(
-            cals[0].href,
-            "/SOGo/dav/user@example.com/Calendar/personal/"
-        );
-        assert_eq!(cals[0].display_name, Some("Personal Calendar".to_string()));
-        assert_eq!(cals[0].color, Some("#AAAAAAFF".to_string()));
-        assert_eq!(cals[0].ctag, Some("-1".to_string()));
-        assert_eq!(cals[0].sync_token, Some("-1".to_string()));
+        // Without a length (chunked), reading stops once past the cap.
+        let chunks = vec![vec![b'x'; 600]; 3];
+        let url = serve_chunked("", chunks.clone()).await;
+        let err = read_body(get(&url).await, 1000)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("more than the 1000 bytes"), "{err}");
+        let url = serve_chunked("", chunks).await;
+        assert_eq!(read_body(get(&url).await, 1800).await.unwrap().len(), 1800);
+    }
+
+    #[tokio::test]
+    async fn parses_run_on_the_blocking_pool_and_hand_the_text_back() {
+        let caller = std::thread::current().id();
+        let (parser, text) =
+            parse_blocking("<x/>".to_string(), |_| Ok(std::thread::current().id())).await;
+        assert_ne!(parser.unwrap(), caller, "parsed on the async thread");
+        assert_eq!(text, "<x/>");
+        let (failed, text) = parse_blocking("bad".to_string(), parse_event_responses).await;
+        assert!(failed.is_err());
+        assert_eq!(text, "bad");
+    }
+
+    #[tokio::test]
+    async fn bodies_are_decoded_with_their_charset() {
+        let url = serve_chunked(
+            "Content-Type: application/xml; charset=\"ISO-8859-1\"\r\n",
+            vec![b"caf\xe9".to_vec()],
+        )
+        .await;
+        assert_eq!(read_body(get(&url).await, 100).await.unwrap(), "café");
+        let url = serve_chunked(
+            "Content-Type: application/xml\r\n",
+            vec!["café".as_bytes().to_vec()],
+        )
+        .await;
+        assert_eq!(read_body(get(&url).await, 100).await.unwrap(), "café");
     }
 
     // --- resolve_url ---
@@ -1133,6 +1523,39 @@ mod tests {
             client.resolve_url("https://other.server.com/calendars/"),
             "https://other.server.com/calendars/"
         );
+    }
+
+    /// Every request refuses a private IP literal that is not allowlisted
+    /// (#363), the saved base URL included: literals never reach the
+    /// guarded resolver, and the allowlist may have changed since the source
+    /// was saved. The refusal names no address.
+    #[tokio::test]
+    async fn requests_refuse_a_private_literal_at_every_call() {
+        let _lock = crate::test_support::ENV_LOCK.lock().await;
+        let _guard = crate::test_support::EnvGuard::new();
+        let _strict = crate::net_guard::strict();
+        let client = CaldavClient::new("https://cal.example.com/dav", "user", "pass");
+        for href in [
+            "http://10.1.2.3/cal/",
+            "http://169.254.169.254/latest/",
+            "http://[fd12::1]:8080/cal/",
+        ] {
+            let err = client.fetch_events(href).await.unwrap_err().to_string();
+            assert_eq!(err, crate::net_guard::REFUSED, "{href}");
+        }
+
+        // A source saved on a literal is refused once it is off the list,
+        // on its own host and port too.
+        let saved = CaldavClient::new("http://10.1.2.3:5232/dav", "user", "pass");
+        let err = saved.check_connection().await.unwrap_err().to_string();
+        assert_eq!(err, crate::net_guard::REFUSED);
+        assert!(saved.fetch_events("/dav/cal/").await.is_err());
+
+        // Allowlisted (in any spelling of the address), the request is built.
+        std::env::set_var("CALRS_ALLOW_PRIVATE_HOSTS", "10.1.2.3, fd12:0::1");
+        let get = reqwest::Method::GET;
+        assert!(saved.request(get.clone(), "http://10.1.2.3:5232/x").is_ok());
+        assert!(client.request(get, "http://[fd12::1]:8080/cal/").is_ok());
     }
 
     #[test]
@@ -1176,425 +1599,6 @@ mod tests {
         );
     }
 
-    // --- parse_calendar_list ---
-
-    #[test]
-    fn parse_calendars_filters_non_calendar() {
-        let xml = r#"
-<d:multistatus>
-  <d:response>
-    <d:href>/dav/calendars/alice/</d:href>
-    <d:propstat><d:prop>
-      <d:resourcetype><d:collection/></d:resourcetype>
-    </d:prop></d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/calendars/alice/default/</d:href>
-    <d:propstat><d:prop>
-      <d:resourcetype><d:collection/><cal:calendar/></d:resourcetype>
-      <d:displayname>Personal</d:displayname>
-    </d:prop></d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/calendars/alice/work/</d:href>
-    <d:propstat><d:prop>
-      <d:resourcetype><d:collection/><cal:calendar/></d:resourcetype>
-      <d:displayname>Work</d:displayname>
-      <aic:calendar-color>#FF0000</aic:calendar-color>
-      <cso:getctag>ctag-123</cso:getctag>
-    </d:prop></d:propstat>
-  </d:response>
-</d:multistatus>"#;
-
-        let cals = parse_calendar_list(xml);
-        assert_eq!(cals.len(), 2);
-
-        assert_eq!(cals[0].href, "/dav/calendars/alice/default/");
-        assert_eq!(cals[0].display_name, Some("Personal".to_string()));
-        assert_eq!(cals[0].color, None);
-
-        assert_eq!(cals[1].href, "/dav/calendars/alice/work/");
-        assert_eq!(cals[1].display_name, Some("Work".to_string()));
-        assert_eq!(cals[1].color, Some("#FF0000".to_string()));
-        assert_eq!(cals[1].ctag, Some("ctag-123".to_string()));
-    }
-
-    #[test]
-    fn parse_calendars_alternative_namespaces() {
-        // BlueMind uses x1: for colors and cs: for ctags
-        let xml = r#"
-<d:multistatus>
-  <d:response>
-    <d:href>/dav/cal/</d:href>
-    <d:propstat><d:prop>
-      <d:resourcetype><d:collection/><cal:calendar/></d:resourcetype>
-      <d:displayname>BlueMind Cal</d:displayname>
-      <x1:calendar-color>#00FF00</x1:calendar-color>
-      <cs:getctag>ctag-bm</cs:getctag>
-    </d:prop></d:propstat>
-  </d:response>
-</d:multistatus>"#;
-
-        let cals = parse_calendar_list(xml);
-        assert_eq!(cals.len(), 1);
-        assert_eq!(cals[0].color, Some("#00FF00".to_string()));
-        assert_eq!(cals[0].ctag, Some("ctag-bm".to_string()));
-    }
-
-    #[test]
-    fn parse_calendars_empty_response() {
-        let xml = "<d:multistatus></d:multistatus>";
-        let cals = parse_calendar_list(xml);
-        assert!(cals.is_empty());
-    }
-
-    #[test]
-    fn parse_calendars_radicale() {
-        // Radicale 3.7.3 (issue #132): default DAV namespace (unprefixed href/
-        // displayname/sync-token), C: for caldav, a SPACE before the self-closing
-        // slash (`<C:calendar />`), CR: addressbooks that must be skipped, and the
-        // principal collection itself (which must not be treated as a calendar).
-        let xml = r#"<?xml version='1.0' encoding='utf-8'?>
-<multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CR="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/" xmlns:ICAL="http://apple.com/ns/ical/"><response><href>/greg/</href><propstat><prop><resourcetype><principal /><collection /></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat><propstat><prop><displayname /><ICAL:calendar-color /><CS:getctag /><sync-token /></prop><status>HTTP/1.1 404 Not Found</status></propstat></response><response><href>/greg/0ff70afa/</href><propstat><prop><resourcetype><C:calendar /><collection /></resourcetype><displayname>Calendrier Pro</displayname><ICAL:calendar-color>#f79f78ff</ICAL:calendar-color><CS:getctag>"ctag-pro"</CS:getctag><sync-token>http://radicale.org/ns/sync/pro</sync-token></prop><status>HTTP/1.1 200 OK</status></propstat></response><response><href>/greg/7d2395d4/</href><propstat><prop><resourcetype><CR:addressbook /><collection /></resourcetype><displayname>Contacts Pros</displayname><CS:getctag>"ctag-contacts"</CS:getctag><sync-token>http://radicale.org/ns/sync/contacts</sync-token></prop><status>HTTP/1.1 200 OK</status></propstat><propstat><prop><ICAL:calendar-color /></prop><status>HTTP/1.1 404 Not Found</status></propstat></response><response><href>/greg/a56013c9/</href><propstat><prop><resourcetype><C:calendar /><collection /></resourcetype><displayname>Calendrier Perso</displayname><ICAL:calendar-color>#74bda7ff</ICAL:calendar-color><CS:getctag>"ctag-perso"</CS:getctag><sync-token>http://radicale.org/ns/sync/perso</sync-token></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
-
-        let cals = parse_calendar_list(xml);
-        assert_eq!(
-            cals.len(),
-            2,
-            "should detect the two C:calendar collections, skipping principal + addressbook"
-        );
-
-        assert_eq!(cals[0].href, "/greg/0ff70afa/");
-        assert_eq!(cals[0].display_name, Some("Calendrier Pro".to_string()));
-        assert_eq!(cals[0].color, Some("#f79f78ff".to_string()));
-        assert_eq!(cals[0].ctag, Some("\"ctag-pro\"".to_string()));
-        assert_eq!(
-            cals[0].sync_token,
-            Some("http://radicale.org/ns/sync/pro".to_string())
-        );
-
-        assert_eq!(cals[1].href, "/greg/a56013c9/");
-        assert_eq!(cals[1].display_name, Some("Calendrier Perso".to_string()));
-        assert_eq!(cals[1].color, Some("#74bda7ff".to_string()));
-    }
-
-    #[test]
-    fn has_calendar_resourcetype_distinguishes_lookalikes() {
-        // Real calendar elements, various prefixes / spacing.
-        assert!(has_calendar_resourcetype("<C:calendar />"));
-        assert!(has_calendar_resourcetype("<C:calendar/>"));
-        assert!(has_calendar_resourcetype("<cal:calendar/>"));
-        assert!(has_calendar_resourcetype(
-            "<calendar xmlns=\"urn:ietf:params:xml:ns:caldav\"/>"
-        ));
-        assert!(has_calendar_resourcetype("<C:calendar></C:calendar>"));
-        // Lookalikes that must NOT count as a calendar resourcetype.
-        assert!(!has_calendar_resourcetype("<ICAL:calendar-color />"));
-        assert!(!has_calendar_resourcetype(
-            "<C:calendar-data>BEGIN:VCALENDAR</C:calendar-data>"
-        ));
-        assert!(!has_calendar_resourcetype(
-            "<C:supported-calendar-component-set />"
-        ));
-        assert!(!has_calendar_resourcetype(
-            "<CR:addressbook /><collection />"
-        ));
-        assert!(!has_calendar_resourcetype("<d:collection/>"));
-    }
-
-    // --- parse_event_responses ---
-
-    // --- parse_sync_response ---
-
-    #[test]
-    fn parse_sync_changes_and_deletions() {
-        let xml = r#"
-<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
-  <d:response>
-    <d:href>/cal/event1.ics</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:getetag>"etag1"</d:getetag>
-        <cal:calendar-data>BEGIN:VCALENDAR
-BEGIN:VEVENT
-UID:ev1
-SUMMARY:Changed event
-END:VEVENT
-END:VCALENDAR</cal:calendar-data>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/cal/deleted-event.ics</d:href>
-    <d:status>HTTP/1.1 404 Not Found</d:status>
-  </d:response>
-  <d:sync-token>https://example.com/sync/new-token-456</d:sync-token>
-</d:multistatus>"#;
-
-        let result = parse_sync_response(xml);
-        assert_eq!(result.changed.len(), 1);
-        assert_eq!(result.changed[0].href, "/cal/event1.ics");
-        assert!(result.changed[0].ical_data.contains("UID:ev1"));
-        assert_eq!(result.deleted_hrefs, vec!["/cal/deleted-event.ics"]);
-        assert_eq!(
-            result.new_sync_token,
-            Some("https://example.com/sync/new-token-456".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_sync_empty_delta() {
-        let xml = r#"
-<d:multistatus xmlns:d="DAV:">
-  <d:sync-token>https://example.com/sync/token-789</d:sync-token>
-</d:multistatus>"#;
-
-        let result = parse_sync_response(xml);
-        assert!(result.changed.is_empty());
-        assert!(result.deleted_hrefs.is_empty());
-        assert_eq!(
-            result.new_sync_token,
-            Some("https://example.com/sync/token-789".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_sync_multiple_deletions() {
-        let xml = r#"
-<d:multistatus xmlns:d="DAV:">
-  <d:response>
-    <d:href>/cal/a.ics</d:href>
-    <d:status>HTTP/1.1 404 Not Found</d:status>
-  </d:response>
-  <d:response>
-    <d:href>/cal/b.ics</d:href>
-    <d:status>HTTP/1.1 404 Not Found</d:status>
-  </d:response>
-  <d:sync-token>token-new</d:sync-token>
-</d:multistatus>"#;
-
-        let result = parse_sync_response(xml);
-        assert!(result.changed.is_empty());
-        assert_eq!(result.deleted_hrefs.len(), 2);
-    }
-
-    /// Regression test for issue #107 / 2026-05-14 production incident.
-    ///
-    /// Per RFC 4918 §9.1, a `<d:response>` for an existing resource may carry
-    /// one or more `<d:propstat>` blocks, each with its own `<d:status>` that
-    /// describes which requested properties succeeded vs which were not found.
-    /// A 404 inside a propstat is a property-level "this prop doesn't exist on
-    /// this resource", NOT a resource-level deletion. Before the fix, the
-    /// parser took the first `<d:status>` it found anywhere in the response
-    /// block and misread a property-level 404 as a deleted href — which is
-    /// what cancelled customer bookings in production.
-    ///
-    /// This XML reproduces the failure shape: a response with a 404 propstat
-    /// (a property that doesn't exist on the resource) ordered BEFORE a 200
-    /// propstat that carries the actual calendar-data. The parser must
-    /// classify this as a `changed` event, not as a deletion.
-    #[test]
-    fn parse_sync_ignores_property_level_404_in_propstat() {
-        let xml = r#"
-<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
-  <d:response>
-    <d:href>/cal/live-event.ics</d:href>
-    <d:propstat>
-      <d:prop><d:getetag/></d:prop>
-      <d:status>HTTP/1.1 404 Not Found</d:status>
-    </d:propstat>
-    <d:propstat>
-      <d:prop>
-        <d:getetag>"abc-123"</d:getetag>
-        <cal:calendar-data>BEGIN:VCALENDAR
-BEGIN:VEVENT
-UID:still-here
-END:VEVENT
-END:VCALENDAR</cal:calendar-data>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:sync-token>https://example.com/sync/t1</d:sync-token>
-</d:multistatus>"#;
-
-        let result = parse_sync_response(xml);
-        assert!(
-            result.deleted_hrefs.is_empty(),
-            "a 404 propstat must NOT be classified as a resource-level deletion; \
-             got deleted_hrefs={:?}",
-            result.deleted_hrefs
-        );
-        assert_eq!(result.changed.len(), 1);
-        assert_eq!(result.changed[0].href, "/cal/live-event.ics");
-        assert!(result.changed[0].ical_data.contains("UID:still-here"));
-    }
-
-    /// Companion to the above: confirm a genuine resource-level deletion
-    /// (a single `<d:status>` directly under `<d:response>`, no propstat)
-    /// is still correctly classified as a deleted href. Strip-only-propstat
-    /// must not over-correct and ignore real deletions.
-    #[test]
-    fn parse_sync_still_detects_real_resource_deletion() {
-        let xml = r#"
-<d:multistatus xmlns:d="DAV:">
-  <d:response>
-    <d:href>/cal/actually-gone.ics</d:href>
-    <d:status>HTTP/1.1 404 Not Found</d:status>
-  </d:response>
-  <d:sync-token>https://example.com/sync/t2</d:sync-token>
-</d:multistatus>"#;
-
-        let result = parse_sync_response(xml);
-        assert_eq!(result.deleted_hrefs, vec!["/cal/actually-gone.ics"]);
-        assert!(result.changed.is_empty());
-    }
-
-    /// 410 Gone (per RFC 7231) means the resource was deliberately removed.
-    /// Some CalDAV servers return 410 instead of 404 for deletions. The parser
-    /// must treat both as resource-level deletions.
-    #[test]
-    fn parse_sync_treats_410_as_deletion() {
-        let xml = r#"
-<d:multistatus xmlns:d="DAV:">
-  <d:response>
-    <d:href>/cal/gone.ics</d:href>
-    <d:status>HTTP/1.1 410 Gone</d:status>
-  </d:response>
-</d:multistatus>"#;
-
-        let result = parse_sync_response(xml);
-        assert_eq!(result.deleted_hrefs, vec!["/cal/gone.ics"]);
-    }
-
-    /// Mixed response: a true deletion (no propstat, resource-level 404),
-    /// a "changed with property-level 404 propstat" entry, and a vanilla
-    /// 200 addition should all coexist in one multistatus and parse correctly.
-    #[test]
-    fn parse_sync_mixed_real_deletion_and_propstat_404() {
-        let xml = r#"
-<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
-  <d:response>
-    <d:href>/cal/deleted.ics</d:href>
-    <d:status>HTTP/1.1 404 Not Found</d:status>
-  </d:response>
-  <d:response>
-    <d:href>/cal/has-propstat-404.ics</d:href>
-    <d:propstat>
-      <d:prop><d:displayname/></d:prop>
-      <d:status>HTTP/1.1 404 Not Found</d:status>
-    </d:propstat>
-    <d:propstat>
-      <d:prop>
-        <d:getetag>"e1"</d:getetag>
-        <cal:calendar-data>BEGIN:VCALENDAR
-BEGIN:VEVENT
-UID:withpropstat404
-END:VEVENT
-END:VCALENDAR</cal:calendar-data>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/cal/normal.ics</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:getetag>"e2"</d:getetag>
-        <cal:calendar-data>BEGIN:VCALENDAR
-BEGIN:VEVENT
-UID:normal
-END:VEVENT
-END:VCALENDAR</cal:calendar-data>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-</d:multistatus>"#;
-
-        let result = parse_sync_response(xml);
-        assert_eq!(result.deleted_hrefs, vec!["/cal/deleted.ics"]);
-        assert_eq!(result.changed.len(), 2);
-        let hrefs: Vec<&str> = result.changed.iter().map(|e| e.href.as_str()).collect();
-        assert!(hrefs.contains(&"/cal/has-propstat-404.ics"));
-        assert!(hrefs.contains(&"/cal/normal.ics"));
-    }
-
-    #[test]
-    fn strip_propstat_blocks_handles_uppercase_and_unprefixed() {
-        // Lowercase prefix
-        let s = "<d:response><d:href>/a</d:href><d:propstat><d:status>404</d:status></d:propstat></d:response>";
-        let out = strip_propstat_blocks(s);
-        assert_eq!(out, "<d:response><d:href>/a</d:href></d:response>");
-
-        // Uppercase prefix (SOGo style)
-        let s = "<D:response><D:href>/b</D:href><D:propstat><D:status>404</D:status></D:propstat></D:response>";
-        let out = strip_propstat_blocks(s);
-        assert_eq!(out, "<D:response><D:href>/b</D:href></D:response>");
-
-        // Unprefixed
-        let s = "<response><href>/c</href><propstat><status>404</status></propstat></response>";
-        let out = strip_propstat_blocks(s);
-        assert_eq!(out, "<response><href>/c</href></response>");
-
-        // `<propstats>` (different element with similar prefix) must NOT be stripped
-        let s = "<d:response><d:propstats-wrapper>keep me</d:propstats-wrapper></d:response>";
-        let out = strip_propstat_blocks(s);
-        assert!(out.contains("propstats-wrapper"));
-        assert!(out.contains("keep me"));
-    }
-
-    // --- parse_event_responses ---
-
-    #[test]
-    fn parse_events_extracts_ical() {
-        let xml = r#"
-<d:multistatus>
-  <d:response>
-    <d:href>/cal/event1.ics</d:href>
-    <d:propstat><d:prop>
-      <cal:calendar-data>BEGIN:VCALENDAR
-BEGIN:VEVENT
-UID:ev1
-END:VEVENT
-END:VCALENDAR</cal:calendar-data>
-    </d:prop></d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/cal/event2.ics</d:href>
-    <d:propstat><d:prop>
-      <c:calendar-data>BEGIN:VCALENDAR
-BEGIN:VEVENT
-UID:ev2
-END:VEVENT
-END:VCALENDAR</c:calendar-data>
-    </d:prop></d:propstat>
-  </d:response>
-</d:multistatus>"#;
-
-        let events = parse_event_responses(xml);
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].href, "/cal/event1.ics");
-        assert!(events[0].ical_data.contains("UID:ev1"));
-        assert_eq!(events[1].href, "/cal/event2.ics");
-        assert!(events[1].ical_data.contains("UID:ev2"));
-    }
-
-    #[test]
-    fn parse_events_skips_empty_data() {
-        let xml = r#"
-<d:multistatus>
-  <d:response>
-    <d:href>/cal/no-data.ics</d:href>
-    <d:propstat><d:prop></d:prop></d:propstat>
-  </d:response>
-</d:multistatus>"#;
-
-        let events = parse_event_responses(xml);
-        assert!(events.is_empty());
-    }
-
     // --- CaldavClient::new origin parsing ---
 
     #[test]
@@ -1629,22 +1633,95 @@ END:VCALENDAR</c:calendar-data>
     #[test]
     fn allowlist_matches_case_insensitively() {
         let list = vec!["radicale".to_string(), "nextcloud.local".to_string()];
-        assert!(is_host_allowlisted("radicale", &list));
-        assert!(is_host_allowlisted("RADICALE", &list));
-        assert!(is_host_allowlisted("Nextcloud.Local", &list));
-        assert!(!is_host_allowlisted("evil.example.com", &list));
-        assert!(!is_host_allowlisted("radicale.example.com", &list));
+        let list = crate::net_guard::Allowlist::fixed(&list);
+        assert!(list.allows("radicale"));
+        assert!(list.allows("RADICALE"));
+        assert!(list.allows("Nextcloud.Local"));
+        assert!(!list.allows("evil.example.com"));
+        assert!(!list.allows("radicale.example.com"));
     }
 
     #[test]
     fn empty_allowlist_matches_nothing() {
-        assert!(!is_host_allowlisted("radicale", &[]));
+        assert!(!crate::net_guard::Allowlist::fixed(&[]).allows("radicale"));
     }
 
     /// All env-var assertions live in one test: Rust runs tests in parallel
     /// within a process, so a second test touching the same env var would race.
     /// The lock is crate-wide rather than module-local because `commands::config`
     /// reads this same variable.
+    #[test]
+    fn private_ranges_are_recognised() {
+        let private = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "198.18.0.1",
+            "198.19.255.255",
+            "224.0.0.1",
+            "239.255.255.250",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+            "::10.0.0.1",
+            "::127.0.0.1",
+            "::ffff:0:10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "64:ff9b::a00:1",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "2002:a00:1::1",
+            "2002:c0a8:101::1",
+            "fc00::1",
+            "fd00::1",
+            "fd12:3456::1",
+            "fdff:ffff::1",
+            "fe80::1",
+            "febf::1",
+            "fec0::1",
+            "feff::1",
+            "ff02::1",
+            "ff05::2",
+        ];
+        for ip in private {
+            let parsed: IpAddr = ip.parse().unwrap();
+            assert!(is_private_ip(&parsed), "{ip} should be private");
+        }
+        let public = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.215.14",
+            "100.63.255.255",
+            "100.128.0.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "223.255.255.255",
+            "172.32.0.1",
+            "2001:4860:4860::8888",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+            "::ffff:0:8.8.8.8",
+            "64:ff9b::808:808",
+            "2002:808:808::1",
+            "fe00::1",
+            "fbff::1",
+        ];
+        for ip in public {
+            let parsed: IpAddr = ip.parse().unwrap();
+            assert!(!is_private_ip(&parsed), "{ip} should be public");
+        }
+    }
+
     #[test]
     fn allowlist_env_var_opts_host_out_of_private_ip_check() {
         // No async runtime in a plain `#[test]`, so blocking on the lock is safe.
@@ -1668,5 +1745,55 @@ END:VCALENDAR</c:calendar-data>
         assert!(validate_caldav_url("http://10.0.0.1").is_err());
 
         std::env::remove_var("CALRS_ALLOW_PRIVATE_HOSTS");
+    }
+
+    /// A server answering every request with `head` (status line and
+    /// headers) followed by `body`, whatever `Content-Length` says.
+    async fn serve_raw(head: String, body: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let head = head.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let _ = socket.read(&mut request).await;
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}/dav/")
+    }
+
+    #[tokio::test]
+    async fn get_event_raw_reads_at_most_the_event_cap() {
+        // A declared length over the cap is refused before anything is read.
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/calendar\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            MAX_EVENT_BYTES + 1
+        );
+        let base = serve_raw(head, b"BEGIN:VCALENDAR").await;
+        let err = CaldavClient::new(&base, "u", "p")
+            .get_event_raw("/dav/cal/", "uid-1")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("more than the"), "{err}");
+
+        // An ordinary event still comes back whole, decoded by its charset.
+        let body: &'static [u8] = b"BEGIN:VCALENDAR\r\nSUMMARY:caf\xe9\r\nEND:VCALENDAR\r\n";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/calendar; charset=iso-8859-1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let base = serve_raw(head, body).await;
+        let text = CaldavClient::new(&base, "u", "p")
+            .get_event_raw("/dav/cal/", "uid-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(text.contains("SUMMARY:caf\u{e9}"), "{text}");
     }
 }

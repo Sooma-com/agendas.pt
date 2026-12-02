@@ -1,22 +1,23 @@
 <!DOCTYPE html>
-<html lang="{{ lang | default("en") }}" translate="no">
+<html lang="{{ (lang or 'en') | html_lang }}" translate="no">
 <head>
   <meta charset="utf-8">
   <meta name="google" content="notranslate">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
   {% set _et = embed_theme | default("") %}
   {% if embed | default(false) and (_et == "light" or _et == "dark") %}
   <meta name="color-scheme" content="{{ _et }}">
   {% else %}
   <meta name="color-scheme" content="light dark">
   {% endif %}
+  <title>{% block title %}Agendas.pt{% endblock %}</title>
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="manifest" href="/site.webmanifest">
   <meta name="theme-color" content="#D53832">
-  <title>{% block title %}Agendas.pt{% endblock %}</title>
   <script>
   // Apply theme ASAP to avoid flash. In embed mode the parent controls theme
   // via ?theme= so we skip localStorage and respect the URL param only.
@@ -28,6 +29,19 @@
     var dark = t === 'dark' || ((t === '' || t === 'auto' || t === 'system') && prefersDark);
     if (dark) document.documentElement.classList.add('dark');
   })();
+  </script>
+  <script>
+  // Defined in <head> because the slot page's script renders its first list
+  // of times while the body is still being parsed: a helper defined at the end
+  // of the body does not exist yet, and the list stays empty in 12h format.
+  window.calrsFormat12h = function(time24) {
+    var parts = time24.split(':');
+    var h = parseInt(parts[0], 10);
+    var m = parts[1];
+    var suffix = h >= 12 ? 'PM' : 'AM';
+    h = h % 12 || 12;
+    return h + ':' + m + ' ' + suffix;
+  };
   </script>
   <style>
     @font-face {
@@ -46,15 +60,18 @@
       src: url(/fonts/inter-latin.woff2) format('woff2');
       unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
     }
+    /* The default palette: warm neutrals (a slightly warm paper, greys
+       with a touch of brown, a warm charcoal in dark mode). Presets and
+       custom themes replace these variables (branding.rs). */
     :root {
-      --bg: #f4f4f5;
-      --surface: #fff;
-      --surface-hover: #fafafa;
-      --text: #18181b;
-      --text-secondary: #52525b;
-      --text-muted: #6b7280;
-      --border: #e4e4e7;
-      --border-hover: #a1a1aa;
+      --bg: #f4f2ee;
+      --surface: #fcfbf8;
+      --surface-hover: #f5f2ec;
+      --text: #1c1917;
+      --text-secondary: #57514a;
+      --text-muted: #736b63;
+      --border: #e7e2da;
+      --border-hover: #a8a29e;
       --accent: #d53832;
       --accent-hover: #b02d28;
       --accent-subtle: #fdf1f0;
@@ -63,6 +80,8 @@
       --success: #16a34a;
       --error-bg: #fef2f2;
       --error-text: #dc2626;
+      --warning: #b45309;
+      --warning-bg: color-mix(in srgb, var(--warning) 11%, transparent);
       --shadow: 0 1px 3px rgba(0,0,0,0.06), 0 1px 2px rgba(0,0,0,0.04);
       --shadow-lg: 0 4px 6px rgba(0,0,0,0.05), 0 2px 4px rgba(0,0,0,0.03);
       --radius: 10px;
@@ -70,14 +89,14 @@
     }
 
     html.dark {
-      --bg: #09090b;
-      --surface: #18181b;
-      --surface-hover: #27272a;
-      --text: #fafafa;
-      --text-secondary: #a1a1aa;
-      --text-muted: #9ca3af;
-      --border: #27272a;
-      --border-hover: #52525b;
+      --bg: #0f0e0c;
+      --surface: #1b1917;
+      --surface-hover: #26231f;
+      --text: #faf8f5;
+      --text-secondary: #b0a89f;
+      --text-muted: #9d958c;
+      --border: #2e2a26;
+      --border-hover: #57514a;
       --accent: #e0524c;
       --accent-hover: #e96f69;
       --accent-subtle: rgba(213,56,50,0.12);
@@ -86,6 +105,7 @@
       --success: #22c55e;
       --error-bg: rgba(220,38,38,0.1);
       --error-text: #f87171;
+      --warning: #fbbf24;
       --shadow: 0 1px 3px rgba(0,0,0,0.3);
       --shadow-lg: 0 4px 6px rgba(0,0,0,0.25);
     }
@@ -107,6 +127,8 @@
     .container {
       max-width: 800px;
       width: 100%;
+      margin-top: auto;
+      margin-bottom: auto;
     }
 
     .card {
@@ -358,8 +380,16 @@
 
     .logo { text-align: left; margin-bottom: 1.25rem; padding-left: 2rem; }
     .logo img { max-height: 40px; max-width: 200px; object-fit: contain; }
-    /* Dark mode: whiten the uploaded logo so a single light/colour logo works on dark too. */
-    html.dark .logo img { filter: brightness(0) invert(1); }
+    /* Agendas.pt: with a single (light) logo, whiten it in the dark theme. */
+    html.dark .logo img:not(.logo-light):not(.logo-dark) { filter: brightness(0) invert(1); }
+    /* With both company logos uploaded, the `html.dark` class set in <head>
+       before first paint picks one, so the theme toggle swaps them without a
+       flash. A dark-only logo shows in the dark theme only. */
+    .logo .logo-dark { display: none; }
+    html.dark .logo .logo-light { display: none; }
+    html.dark .logo .logo-dark { display: inline; }
+    html:not(.dark) .logo-dark-only { display: none; }
+    .logo img[data-failed], html.dark .logo img[data-failed] { display: none; }
 
     .powered {
       text-align: center;
@@ -415,14 +445,33 @@
     }
 
     /* Interactive card hover lift */
-    a.card {
+    a.card, .card.card-link {
       transition: border-color 0.15s ease, box-shadow 0.2s ease, transform 0.2s ease;
     }
-    a.card:hover {
+    a.card:hover, .card.card-link:hover {
       border-color: var(--accent-border);
       box-shadow: var(--shadow-lg);
       transform: translateY(-2px);
     }
+
+    /* Clickable card that may contain its own links (e.g. a markdown
+       description). A link cannot be nested in another link, so the card is a
+       <div> and the title link stretches over it with ::after. Inner links
+       are lifted above that overlay so they keep their own target. */
+    .card.card-link { position: relative; }
+    .card-link-title { color: inherit; text-decoration: none; }
+    .card-link-title::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: var(--radius-lg);
+    }
+    .card-link-title:focus-visible { outline: none; }
+    .card-link-title:focus-visible::after {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .card.card-link a:not(.card-link-title) { position: relative; z-index: 1; }
 
     /* Status badges */
     .badge {
@@ -513,7 +562,7 @@
   </script>
   {% if impersonating %}
   <div style="position: fixed; top: 0; left: 0; right: 0; z-index: 9999; background: #f59e0b; color: #000; text-align: center; padding: 0.5rem 1rem; font-size: 0.875rem; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 0.75rem;">
-    <span>You are impersonating <strong>{{ impersonating_name }}</strong></span>
+    <span>{{ t("base-impersonating", name='<strong>' ~ (impersonating_name | escape) ~ '</strong>') | safe }}</span>
     <form method="post" action="/dashboard/admin/stop-impersonate" style="margin: 0; display: inline;">
       <button type="submit" style="background: #000; color: #fff; border: none; padding: 0.25rem 0.75rem; border-radius: 6px; font-size: 0.8rem; font-weight: 600; cursor: pointer;">{{ t("base-stop-impersonating") }}</button>
     </form>
@@ -661,16 +710,6 @@
     if (el) calrsLoader.show();
   });
 })();
-</script>
-<script>
-window.calrsFormat12h = function(time24) {
-  var parts = time24.split(':');
-  var h = parseInt(parts[0], 10);
-  var m = parts[1];
-  var suffix = h >= 12 ? 'PM' : 'AM';
-  h = h % 12 || 12;
-  return h + ':' + m + ' ' + suffix;
-};
 </script>
 {% if embed %}
 <script>

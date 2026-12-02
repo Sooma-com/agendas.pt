@@ -1,52 +1,130 @@
 {% extends "dashboard_base.html" %}
 {% block title %}{{ t("sources-page-title") }} — Agendas.pt{% endblock %}
+{% block main_class %}has-cards{% endblock %}
 {% block dashboard_content %}
-<div class="card">
-  <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-    <h1 style="margin-bottom: 0;">{{ t("sources-heading") }}</h1>
-    <a href="/dashboard/sources/new" class="slot-btn" style="text-decoration: none; font-size: 0.85rem; font-weight: 600; color: var(--accent); border-color: var(--accent);">+ {{ t("sources-add") }}</a>
+{% import "partials/icons.html" as ic %}
+<style>
+  .sources-heading, .source-summary, .source-title, .source-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .sources-heading { justify-content: space-between; margin-bottom: 1rem; }
+  .source-item { padding: 0.9rem 0; border-bottom: 1px solid var(--rule); }
+  .source-summary { gap: 0.75rem 1rem; align-items: baseline; }
+  .source-details { flex: 1 1 18rem; min-width: 0; overflow-wrap: anywhere; }
+  .source-title { margin-bottom: 0.25rem; }
+  .source-provider { font-size: 11.5px; padding: 0 0.35rem; border: 1px solid var(--rule); border-radius: 3px; color: var(--text-secondary); }
+  .source-url, .source-meta { color: var(--text-muted); font-size: 12.5px; }
+  .source-meta { margin-top: 0.25rem; line-height: 1.6; }
+  .source-actions { gap: 0.375rem; }
+  .source-actions .ui-btn { white-space: normal; }
+  .source-status { display: flex; align-items: center; gap: 0.4rem; }
+  .source-state { font-weight: 600; }
+  .source-state.is-error { color: var(--error-text); }
+  .source-title strong { font-size: 15px; }
+  .source-sync-error { margin-top: 0.6rem; color: var(--error-text); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+  .source-write-calendar { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+  .source-write-calendar label { font-size: 12.5px; color: var(--text-muted); }
+  .source-write-calendar select { flex: 1; min-width: 0; max-width: 300px; height: 1.75rem; padding: 0 0.5rem; border: 1px solid var(--border-hover); border-radius: var(--r-control); font-size: 13px; font-family: inherit; background: var(--surface); color: var(--text); }
+  .dest-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; padding: 0.6rem 0; border-bottom: 1px solid var(--rule); }
+  .dest-row label { flex: 1 1 14rem; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+  .dest-row .dest-team { color: var(--text-muted); font-size: 12.5px; }
+  .dest-row select { flex: 0 1 300px; min-width: 0; height: 1.75rem; padding: 0 0.5rem; border: 1px solid var(--border-hover); border-radius: var(--r-control); font-size: 13px; font-family: inherit; background: var(--surface); color: var(--text); }
+  .dest-refused { flex-basis: 100%; margin: 0; color: var(--error-text); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+  .dest-help { color: var(--text-muted); font-size: 13px; line-height: 1.55; margin: 0 0 0.5rem; max-width: 60rem; }
+  .dest-actions { margin-top: 0.75rem; }
+  @media (max-width: 600px) {
+    .dest-row { flex-direction: column; align-items: stretch; }
+    .dest-row select { flex: auto; width: 100%; min-height: 44px; font-size: 1rem; }
+    .source-summary { flex-direction: column; align-items: stretch; }
+    .source-details { flex-basis: auto; }
+    .source-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .source-actions .ui-btn { width: 100%; min-height: 44px; height: 100%; }
+    .source-write-calendar { flex-direction: column; align-items: stretch; }
+    .source-write-calendar select { flex: auto; width: 100%; max-width: none; min-height: 44px; font-size: 1rem; }
+  }
+</style>
+<header class="page-header">
+  <div class="page-header-text">
+    <h1 class="page-title">{{ t("sources-heading") }}</h1>
+    <p class="page-subtitle">{{ t("sources-subtitle") }}</p>
   </div>
+  {% if not lock_user_sources or is_admin %}
+  <div class="page-actions">
+    <a href="/dashboard/sources/new" class="ui-btn ui-btn--primary" data-shortcut="new">{{ t("sources-add") }}</a>
+  </div>
+  {% endif %}
+</header>
+{% if lock_user_sources and not is_admin %}
+<div class="notice notice--info" role="status">{{ ic.icon("shield") }}<span>{{ t("sources-locked-notice") }}</span></div>
+{% endif %}
+<section class="card">
+  {% if error %}<div class="notice notice--error" role="alert" style="margin-bottom: 1rem;">{{ ic.icon("alert", 14) }}<span>{{ error }}</span></div>{% endif %}
   {% if sources %}
     {% for s in sources %}
-    <div style="padding: 0.75rem 0; {% if not loop.last %}border-bottom: 1px solid var(--border);{% endif %}">
-      <div style="display: flex; justify-content: space-between; align-items: center;">
-        <div style="flex: 1; min-width: 0;">
+    <div class="source-item">
+      <div class="source-summary">
+        <div class="source-details">
+          <div class="source-title">
           <strong>{{ s.name }}</strong>
           {% if s.provider_label %}
-            <span style="margin-left: 0.5rem; font-size: 0.7rem; padding: 0.125rem 0.5rem; border: 1px solid var(--border); border-radius: 999px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em;">{{ s.provider_label }}</span>
+            <span class="source-provider">{{ s.provider_label }}</span>
           {% endif %}
-          <div style="color: var(--text-muted); font-size: 0.8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ s.url }}</div>
-          <div style="color: var(--text-muted); font-size: 0.75rem;">{% if s.auth_type == "oauth2" %}<span style="background: var(--accent); color: white; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.7rem; font-weight: 600;">OAuth2</span> {{ s.username }}{% else %}{{ s.username }}{% endif %} &middot; {{ t("sources-last-sync") }} {{ s.last_synced }}</div>
+          {% if s.managed %}
+            <span class="source-provider" title="{{ t('sources-admin-managed-title') }}">{{ t("sources-admin-managed") }}</span>
+          {% endif %}
+          </div>
+          <div class="source-url">{{ s.url }}</div>
+          <div class="source-meta">{% if s.auth_type == "oauth2" %}<span class="badge badge-info">OAuth2</span> {% endif %}{{ s.username }}</div>
+          <div class="source-meta source-status">
+            {% if s.sync_error %}<span class="source-state is-error">{{ ic.icon("alert", 13) }}</span><span class="source-state is-error">{{ t("sources-state-failing") }}</span>{% endif %}
+            {% if s.last_synced_iso %}{{ t("sources-last-sync") }} <time class="rel-time is-plain" datetime="{{ s.last_synced_iso }}">{{ s.last_synced }} UTC</time>{% else %}{{ t("sources-never-synced") }}{% endif %}
+          </div>
+          {% if s.calendar_count %}<div class="source-meta">{{ t("sources-calendars-synced", synced=s.synced_count, total=s.calendar_count) }}</div>{% endif %}
         </div>
-        <div style="display: flex; gap: 0.375rem; align-items: center; flex-shrink: 0; margin-left: 0.75rem;">
+        <div class="source-actions">
           <form method="post" action="/dashboard/sources/{{ s.id }}/sync" style="margin: 0;">
-            <button type="submit" class="slot-btn" style="font-size: 0.8rem; cursor: pointer; color: var(--accent); border-color: var(--accent);">{{ t("sources-sync") }}</button>
+            <button type="submit" class="ui-btn ui-btn--sm">{{ t("sources-sync") }}</button>
           </form>
           <form method="post" action="/dashboard/sources/{{ s.id }}/force-sync" style="margin: 0;">
-            <button type="submit" class="slot-btn" style="font-size: 0.8rem; cursor: pointer;" title="{{ t('sources-full-resync-title') }}">{{ t("sources-full-resync") }}</button>
+            <button type="submit" class="ui-btn ui-btn--sm" title="{{ t('sources-full-resync-title') }}">{{ t("sources-full-resync") }}</button>
           </form>
           <form method="post" action="/dashboard/sources/{{ s.id }}/test" style="margin: 0;">
-            <button type="submit" class="slot-btn" style="font-size: 0.8rem; cursor: pointer;">{{ t("sources-test") }}</button>
+            <button type="submit" class="ui-btn ui-btn--sm">{{ t("sources-test") }}</button>
           </form>
-          {% if s.auth_type == "oauth2" %}
-          <a href="/dashboard/sources/google/connect" class="slot-btn" style="font-size: 0.8rem; cursor: pointer; text-decoration: none;" title="{{ t('sources-reconnect-title') }}">{{ t("sources-reconnect") }}</a>
-          {% else %}
-          <a href="/dashboard/sources/{{ s.id }}/edit" class="slot-btn" style="font-size: 0.8rem; cursor: pointer; text-decoration: none;">{{ t("sources-edit") }}</a>
+          {% if s.calendar_count %}
+          <a href="/dashboard/sources/{{ s.id }}/calendars" class="ui-btn ui-btn--sm">{{ t("sources-calendars") }}</a>
           {% endif %}
-          <button type="button" class="slot-btn" style="font-size: 0.8rem; color: var(--error-text); cursor: pointer;" data-confirm="{{ t('sources-remove-confirm', name=s.name) }}" onclick="if(confirm(this.dataset.confirm)) this.closest('div').querySelector('.remove-form').submit();">{{ t("sources-remove") }}</button>
-          <form method="post" action="/dashboard/sources/{{ s.id }}/remove" class="remove-form" style="display: none;"></form>
+          {% if not s.managed or is_admin %}
+          {% if s.provider_type == "microsoft" %}
+          <form method="post" action="/dashboard/sources/microsoft/connect" style="margin: 0;">
+            <input type="hidden" name="source_id" value="{{ s.id }}">
+            <button type="submit" class="ui-btn ui-btn--sm" title="{{ t('sources-reconnect-title') }}" {% if impersonating %}disabled{% endif %}>{{ t("sources-reconnect") }}</button>
+          </form>
+          {% elif s.auth_type == "oauth2" %}
+          <a href="/dashboard/sources/google/connect" class="ui-btn ui-btn--sm" title="{{ t('sources-reconnect-title') }}">{{ t("sources-reconnect") }}</a>
+          {% elif not s.managed %}
+          <a href="/dashboard/sources/{{ s.id }}/edit" class="ui-btn ui-btn--sm">{{ t("sources-edit") }}</a>
+          {% endif %}
+          <button type="button" class="ui-btn ui-btn--sm ui-btn--danger source-remove" data-confirm="{{ t('sources-remove-confirm', name=s.name) }}" data-confirm-form="remove-source-{{ s.id }}">{{ t("sources-remove") }}</button>
+          <form method="post" action="/dashboard/sources/{{ s.id }}/remove" id="remove-source-{{ s.id }}" class="remove-form" style="display: none;"></form>
+          {% endif %}
         </div>
       </div>
+      {% if s.sync_error %}<div class="source-sync-error">{{ t("sources-sync-failing", since=s.sync_failing_since, error=s.sync_error) }}</div>{% endif %}
+      {% if s.not_ready %}<div class="notice notice--warning" style="font-size: 13px; padding: 0.45rem 0.7rem; margin-top: 0.5rem;">{{ ic.icon("alert", 14) }}<span>{{ t("sources-microsoft-not-ready") }}</span></div>{% endif %}
       {% if s.calendars %}
       <div style="margin-top: 0.5rem;">
         {% if not s.write_calendar_href %}
-        <div style="margin-bottom: 0.4rem; padding: 0.4rem 0.6rem; background: rgba(234, 179, 8, 0.12); border: 1px solid rgba(234, 179, 8, 0.4); border-radius: var(--radius); color: var(--text); font-size: 0.78rem;">
-          ⚠ {{ t("sources-no-write-calendar") }}
-        </div>
+        <div class="notice notice--warning" style="font-size: 13px; padding: 0.45rem 0.7rem; margin-bottom: 0.5rem;">{{ ic.icon("alert", 14) }}<span>{{ t("sources-no-write-calendar") }}</span></div>
+        {% elif s.write_calendar_read_only %}
+        <div class="notice notice--warning" style="font-size: 13px; padding: 0.45rem 0.7rem; margin-bottom: 0.5rem;">{{ ic.icon("alert", 14) }}<span>{{ t("sources-write-calendar-read-only") }}</span></div>
         {% endif %}
-        <form method="post" action="/dashboard/sources/{{ s.id }}/write-calendar" style="margin: 0; display: flex; align-items: center; gap: 0.5rem;">
-          <label style="font-size: 0.8rem; color: var(--text-muted); white-space: nowrap;">{{ t("sources-write-bookings-to") }}</label>
-          <select name="calendar_href" style="flex: 1; padding: 0.25rem 0.5rem; border: 1px solid var(--border); border-radius: var(--radius); font-size: 0.8rem; font-family: inherit; background: var(--surface); color: var(--text); max-width: 300px;" onchange="this.form.submit()">
+        <form method="post" action="/dashboard/sources/{{ s.id }}/write-calendar" class="source-write-calendar">
+          <label>{{ t("sources-write-bookings-to") }}</label>
+          <select name="calendar_href" onchange="this.form.submit()">
             <option value="">{{ t("sources-write-none") }}</option>
             {% for cal in s.calendars %}
             <option value="{{ cal.href }}" {% if cal.href == s.write_calendar_href %}selected{% endif %}>{{ cal.name }}</option>
@@ -57,8 +135,37 @@
       {% endif %}
     </div>
     {% endfor %}
-  {% else %}
-    <p class="empty" style="padding: 1rem;">{{ t("sources-empty", link='<a href="/dashboard/sources/new" style="color: var(--accent); text-decoration: none;">' ~ (t("sources-empty-link-label") | escape) ~ '</a>') | safe }}</p>
+  {% elif not lock_user_sources %}
+    <p class="empty-line">{{ t("sources-empty", link='<a href="/dashboard/sources/new">' ~ (t("sources-empty-link-label") | escape) ~ '</a>') | safe }}</p>
   {% endif %}
-</div>
+</section>
+{% if destinations %}
+<section class="card" id="destinations" aria-labelledby="dest-title">
+  <div class="card-head"><h2 id="dest-title">{{ t("sources-destinations-heading") }}</h2></div>
+  <div class="card-body">
+  <p class="dest-help">{{ t("sources-destinations-help") }}</p>
+  {% if destinations_status == "saved" %}
+  <div class="notice notice--success" role="status" style="margin-bottom: 0.5rem;">{{ t("sources-destinations-saved") }}</div>
+  {% elif destinations_status == "refused" %}
+  <div class="notice notice--warning" role="alert" style="margin-bottom: 0.5rem;">{{ ic.icon("alert", 14) }}<span>{{ t("write-destination-not-yours") }}</span></div>
+  {% endif %}
+  <form method="post" action="/dashboard/sources/destinations">
+    {% for et in destinations %}
+    <div class="dest-row">
+      <label for="dest-{{ et.id }}">{{ et.title }}{% if et.team %} <span class="dest-team">{{ et.team }}</span>{% endif %}</label>
+      <select id="dest-{{ et.id }}" name="et_{{ et.id }}">
+        <option value="">{{ t("etf-write-destination-default") }}</option>
+        {% if et.unavailable %}<option value="{{ et.unavailable.id }}" selected>{{ et.unavailable.name }}</option>{% endif %}
+        {% for cal in destination_calendars %}
+        <option value="{{ cal.id }}" {% if cal.id == et.selected %}selected{% endif %}>{{ cal.name }}</option>
+        {% endfor %}
+      </select>
+      {% if et.refused %}<p class="dest-refused">{{ ic.icon("alert", 13) }} {{ t("write-destination-refused", error=et.refused) }}</p>{% endif %}
+    </div>
+    {% endfor %}
+    <div class="dest-actions"><button type="submit" class="ui-btn ui-btn--sm ui-btn--primary">{{ t("source-calendars-save") }}</button></div>
+  </form>
+  </div>
+</section>
+{% endif %}
 {% endblock %}

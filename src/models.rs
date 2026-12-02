@@ -33,6 +33,11 @@ pub struct User {
     pub allow_dynamic_group: bool,
     pub language: Option<String>,
     pub active_languages: Option<String>,
+    /// Language of the user's public pages (/u/{username} and the legacy /{slug} routes): 'visitor'
+    /// (the visitor's browser language) or 'host' (`language`). See
+    /// `web::user_page_lang`.
+    #[sqlx(default)]
+    pub public_page_language: String,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
@@ -150,6 +155,12 @@ pub struct EventType {
     /// in addition to email. Defaults to false so existing event types are
     /// unaffected. The gateway used is instance-wide (see `sms_config`).
     pub sms_notifications_enabled: bool,
+    /// First calendar day (event type timezone, inclusive) on which an
+    /// appointment may take place. `None` means no lower bound.
+    pub bookable_from: Option<chrono::NaiveDate>,
+    /// Last calendar day (event type timezone, inclusive) on which an
+    /// appointment may take place. `None` means no upper bound.
+    pub bookable_until: Option<chrono::NaiveDate>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
@@ -188,6 +199,8 @@ pub struct AvailabilityOverride {
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct Booking {
+    /// 0: legacy local timestamps; 1: explicit UTC timestamps.
+    pub time_version: i32,
     pub id: String,
     pub event_type_id: String,
     pub uid: String,

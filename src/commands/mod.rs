@@ -6,4 +6,7 @@ pub mod resource;
 
 pub mod source;
 pub mod sync;
+pub mod sync_health;
+pub mod sync_scheduler;
+pub mod time_off;
 pub mod user;

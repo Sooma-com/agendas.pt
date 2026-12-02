@@ -1,9 +1,10 @@
 {% extends "base.html" %}
+{% import "partials/phosphor.html" as ph %}
 
 {% block title %}{{ event_type.title }} — {{ host_name }}{% endblock %}
 
 {% block content %}
-{# Compute base path: reschedule, /t/token, /team/team_slug/slug, /username/slug, or /slug #}
+{# Compute base path: reschedule, /t/token, /team/team_slug/slug, /username/slug (Agendas.pt: no /u/), or /slug #}
 {% if reschedule_base is defined and reschedule_base %}
   {% set base = reschedule_base %}
 {% elif team_token is defined and team_token %}
@@ -16,7 +17,7 @@
   {% set base = "/" ~ event_type.slug %}
 {% endif %}
 
-<div class="logo">{% if company_link %}<a href="{{ company_link }}" target="_blank" rel="noopener noreferrer">{% endif %}<img src="/logo" alt="" onerror="this.closest('.logo').style.display='none'">{% if company_link %}</a>{% endif %}</div>
+{% include "partials/public_logo.html" %}
 
 <style>
   /* Override container width for the wider layout */
@@ -38,13 +39,14 @@
     flex-direction: column;
     gap: 0.75rem;
   }
+  /* Agendas.pt: the host or team block links to their page. */
+  a.slots-info-hostlink { color: inherit; text-decoration: none; cursor: pointer; }
+  a.slots-info-hostlink:hover .slots-info-name { color: var(--accent); text-decoration: underline; }
   .slots-info-host {
     display: flex;
     align-items: center;
     gap: 0.625rem;
   }
-  a.slots-info-hostlink { color: inherit; text-decoration: none; cursor: pointer; }
-  a.slots-info-hostlink:hover .slots-info-name { color: var(--accent); text-decoration: underline; }
   .slots-info-avatar {
     width: 40px;
     height: 40px;
@@ -96,8 +98,10 @@
     font-size: 0.9rem;
     flex-shrink: 0;
     width: 1rem;
-    text-align: center;
+    display: inline-flex;
+    justify-content: center;
   }
+  .slots-info-setting-label svg { vertical-align: -2px; }
 
 
   /* Right: calendar + slots */
@@ -129,6 +133,15 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
     color: var(--text-muted);
+  }
+  /* Read-only sentence in place of a setting (the owner fixed the timezone):
+     a sentence, so no capitals and no letter spacing. */
+  .slots-info-setting-label.slots-info-setting-note {
+    font-size: 0.8rem;
+    font-weight: 500;
+    text-transform: none;
+    letter-spacing: 0;
+    color: var(--text-secondary);
   }
   .slots-info-setting select {
     padding: 0.4rem 0.5rem;
@@ -190,29 +203,49 @@
   }
   .cal-nav {
     display: flex;
-    gap: 0.25rem;
+    gap: 0.375rem;
   }
+  /* The ←/→ glyph stays as the accessible name; a drawn chevron replaces it visually. */
   .cal-nav a, .cal-nav span.disabled {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 30px;
-    height: 30px;
-    border-radius: 50%;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
     border: 1px solid var(--border);
     background: var(--surface);
     color: var(--text);
     text-decoration: none;
-    font-size: 0.8rem;
-    transition: all 0.15s ease;
+    font-size: 0;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   }
+  .cal-nav a::before, .cal-nav span.disabled::before {
+    content: '';
+    width: 8px;
+    height: 8px;
+    border-left: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    border-radius: 1px;
+  }
+  .cal-nav > :first-child::before { transform: translateX(2px) rotate(45deg); }
+  .cal-nav > :last-child::before { transform: translateX(-2px) rotate(-135deg); }
   .cal-nav a:hover {
-    border-color: var(--border-hover);
-    background: var(--surface-hover);
+    border-color: var(--accent);
+    background: var(--accent-subtle);
+    color: var(--accent);
+  }
+  .cal-nav a:active { transform: scale(0.94); }
+  .cal-nav a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .cal-nav span.disabled {
-    opacity: 0.3;
-    cursor: default;
+    color: var(--text-muted);
+    border-color: transparent;
+    background: transparent;
+    opacity: 0.4;
+    cursor: not-allowed;
   }
   .cal-weekdays {
     display: grid;
@@ -261,19 +294,53 @@
     background: var(--accent) !important;
     color: #fff !important;
   }
+  .cal-cell:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   .cal-cell.today:not(.selected) {
     box-shadow: inset 0 0 0 2px var(--accent);
   }
   .cal-cell.past {
     opacity: 0.3;
   }
-  .cal-cell.other-month {
-    opacity: 0.25;
-    font-size: 0.775rem;
+  /* Days of the neighbouring months are quieter than this month's, so the
+     grid still shows where the month ends: a bookable one is a paler copy of
+     a bookable day, the others are fainter still. */
+  .cal-cell.other-month.has-slots:not(.selected) {
+    color: color-mix(in srgb, var(--text) 62%, var(--surface));
+    font-weight: 500;
+  }
+  /* On a dark surface the tile itself carries the weight: thin it too. */
+  html.dark .cal-cell.other-month.has-slots:not(.selected):not(:hover) {
+    color: var(--text-muted);
+    background: color-mix(in srgb, var(--surface-hover) 45%, transparent);
+  }
+  .cal-cell.other-month.has-slots:not(.selected):hover {
+    color: var(--text);
+  }
+  .cal-cell.other-month:not(.has-slots):not(.past) {
+    opacity: 0.5;
+  }
+  .cal-month-tag {
+    position: absolute;
+    top: 14%;
+    left: 0;
+    right: 0;
+    text-align: center;
+    font-size: 0.55rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    line-height: 1;
+    pointer-events: none;
+  }
+  /* Only a day that leads to its month is a link. */
+  .cal-cell.other-month.to-month {
     cursor: pointer;
   }
-  .cal-cell.other-month:hover {
-    opacity: 0.45;
+  .cal-cell.other-month.to-month:hover {
+    opacity: 0.8;
     background: var(--surface-hover);
   }
   /* Available day dot removed — the bold text + background is enough */
@@ -331,6 +398,20 @@
     transform: scale(0.97);
   }
   /* Slot pill dot removed — pills are visually distinct enough */
+  /* Shown when the day's UTC offset differs from the one in the picker */
+  .slot-offset-note {
+    margin-bottom: 0.6rem;
+    padding: 0.45rem 0.6rem;
+    border-left: 3px solid var(--accent);
+    border-radius: var(--radius);
+    background: var(--accent-subtle);
+    color: var(--text);
+    font-size: 0.78rem;
+    line-height: 1.35;
+  }
+  .slot-offset-note[hidden] {
+    display: none;
+  }
   .slot-empty {
     text-align: center;
     padding: 1.5rem 1rem;
@@ -428,9 +509,8 @@
       font-size: 0.85rem;
     }
     .cal-nav a, .cal-nav span.disabled {
-      width: 26px;
-      height: 26px;
-      font-size: 0.7rem;
+      width: 32px;
+      height: 32px;
     }
     .slot-pill {
       padding: 0.4rem 0.625rem;
@@ -527,9 +607,9 @@
     color: var(--accent);
     font-weight: 800;
   }
-  /* Reserve the today-dot's space on every column so the active-day marker
-     never makes that column's header taller and pushes its slots out of
-     alignment with the same hours on other days. */
+  /* Agendas.pt: reserve the today dot's space on every column, so the
+     marker never makes that column's header taller and pushes its slots out
+     of line with the same hours on the other days. */
   .week-day-header .week-day-num::after {
     content: '';
     display: block;
@@ -690,7 +770,7 @@
 {% if reschedule_info is defined and reschedule_info %}
 <div class="reschedule-banner">
   <span style="font-size: 1.1rem;">&#128260;</span>
-  <span>Rescheduling: <strong>{{ reschedule_info.event_title }}</strong> (currently {{ reschedule_info.old_date }} at {{ reschedule_info.old_time }})</span>
+  <span>{{ t("slots-rescheduling-banner", title='<strong>' ~ (reschedule_info.event_title | escape) ~ '</strong>', date=reschedule_info.old_date | escape, time=reschedule_info.old_time | escape) | safe }}</span>
 </div>
 {% endif %}
 
@@ -710,19 +790,13 @@
         <div class="slots-info-name">{{ host_name }}</div>
         {% if team_members is defined and team_members %}
         <div style="display: flex; align-items: center; margin-top: 0.25rem;">
-          {% for m in team_members %}{% if loop.index0 < 6 %}
-          <span title="{{ m.name }}" style="width: 24px; height: 24px; border-radius: 50%; background: {{ m.color }}; color: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: 0.55rem; font-weight: 600; flex-shrink: 0; overflow: hidden; border: 2px solid var(--surface); position: relative; z-index: {{ 50 - loop.index0 }};{% if loop.index0 > 0 %} margin-left: -6px;{% endif %}">
-            {% if m.has_avatar %}<img src="/avatar/{{ m.id }}" alt="" style="width:100%;height:100%;object-fit:cover;" onerror="this.parentElement.textContent='{{ m.initials }}'">{% else %}{{ m.initials }}{% endif %}
+          {% for m in team_members %}
+          <span title="{{ m.name }}" style="width: 24px; height: 24px; border-radius: 50%; background: {{ m.color if m.color is defined and m.color else 'var(--accent)' }}; color: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: 0.55rem; font-weight: 600; flex-shrink: 0; overflow: hidden; border: 2px solid var(--surface);{% if loop.index0 > 0 %} margin-left: -6px;{% endif %}">
+            {% if m.has_avatar %}<img src="/avatar/{{ m.id }}" alt="" data-initials="{{ m.initials }}" onerror="this.parentElement.textContent=this.dataset.initials" style="width:100%;height:100%;object-fit:cover;">{% else %}{{ m.initials }}{% endif %}
           </span>
-          {% endif %}{% endfor %}
-          {# Decorative placeholder teammates (no real people). Dropped once the team has 4+ real members, so the row never exceeds 6 circles. #}
-          {% if team_members | length < 4 %}
-          <span aria-hidden="true" style="width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:0.55rem;font-weight:700;color:#fff;flex-shrink:0;overflow:hidden;border:2px solid var(--surface);margin-left:-6px;position:relative;z-index:3;background:#5664c0;">SF</span>
-          <span aria-hidden="true" style="width:24px;height:24px;border-radius:50%;flex-shrink:0;overflow:hidden;border:2px solid var(--surface);margin-left:-6px;position:relative;z-index:2;"><img src="data:image/jpeg;base64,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" alt="" style="width:100%;height:100%;object-fit:cover;display:block;"></span>
-          <span aria-hidden="true" style="width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:0.55rem;font-weight:700;color:#fff;flex-shrink:0;overflow:hidden;border:2px solid var(--surface);margin-left:-6px;position:relative;z-index:1;background:#c98a2e;">ML</span>
-          {% endif %}
-          {% if team_members | length > 6 %}
-          <span style="width: 24px; height: 24px; border-radius: 50%; background: var(--surface-hover); color: var(--text-muted); display: inline-flex; align-items: center; justify-content: center; font-size: 0.55rem; font-weight: 600; flex-shrink: 0; border: 2px solid var(--surface); margin-left: -6px;">+{{ team_members | length - 6 }}</span>
+          {% endfor %}
+          {% if team_members_total > team_members | length %}
+          <span title="{{ t('teams-member-count', count=team_members_total) }}" style="width: 24px; height: 24px; border-radius: 50%; background: var(--surface-hover); color: var(--text-muted); display: inline-flex; align-items: center; justify-content: center; font-size: 0.55rem; font-weight: 600; flex-shrink: 0; border: 2px solid var(--surface); margin-left: -6px;">+{{ team_members_total - team_members | length }}</span>
           {% endif %}
         </div>
         {% endif %}
@@ -733,7 +807,7 @@
       <div style="display: flex; align-items: center;">
         {% for m in dg_members %}{% if loop.index0 < 4 %}
         <span title="{{ m.name }}" style="width: 36px; height: 36px; border-radius: 50%; background: var(--accent); color: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: 0.7rem; font-weight: 600; flex-shrink: 0; overflow: hidden; border: 2px solid var(--surface);{% if loop.index0 > 0 %} margin-left: -10px;{% endif %}">
-          {% if m.has_avatar %}<img src="/avatar/{{ m.id }}" alt="" style="width:100%;height:100%;object-fit:cover;" onerror="this.parentElement.textContent='{{ m.initials }}'">{% else %}{{ m.initials }}{% endif %}
+          {% if m.has_avatar %}<img src="/avatar/{{ m.id }}" alt="" style="width:100%;height:100%;object-fit:cover;">{% else %}{{ m.initials }}{% endif %}
         </span>
         {% endif %}{% endfor %}
         {% if dg_members | length > 4 %}
@@ -763,48 +837,76 @@
     {% endif %}
     <div class="slots-info-meta">
       <div class="slots-info-meta-item">
-        <span class="slots-info-meta-icon">&#128339;</span>
-        <span>{{ event_type.duration_min }} min</span>
+        <span class="slots-info-meta-icon">{{ ph.icon("clock", 15) }}</span>
+        <span>{{ duration_label(event_type.duration_min) }}</span>
       </div>
       {% if not (host_user_id is defined and host_user_id) %}
       <div class="slots-info-meta-item">
-        <span class="slots-info-meta-icon">&#128100;</span>
+        <span class="slots-info-meta-icon">{{ ph.icon("user", 15) }}</span>
         <span>{{ host_name }}</span>
       </div>
       {% endif %}
-      {% if (event_type.location_value is defined and event_type.location_value) or (event_type.location_type is defined and (event_type.location_type == "jitsi_auto" or event_type.location_type == "webhook_auto")) %}
+      {% if (event_type.location_value is defined and event_type.location_value) or (event_type.location_type is defined and (event_type.location_type == "jitsi_auto" or event_type.location_type == "webhook_auto" or event_type.location_type == "google_meet")) %}
       <div class="slots-info-meta-item">
-        <span class="slots-info-meta-icon">&#128205;</span>
+        <span class="slots-info-meta-icon">{% if event_type.location_type is defined and event_type.location_type == "phone" %}{{ ph.icon("phone", 15) }}{% elif event_type.location_type is defined and event_type.location_type in ["jitsi_auto", "webhook_auto", "google_meet", "link"] %}{{ ph.icon("video-camera", 15) }}{% else %}{{ ph.icon("map-pin", 15) }}{% endif %}</span>
         {% if event_type.location_type is defined and event_type.location_type == "in_person" %}
           <span>{{ event_type.location_value }}</span>
         {% else %}
-          <span>{% if event_type.location_type == "jitsi_auto" %}{% if meeting_jitsi_label %}{{ meeting_jitsi_label }}{% else %}{{ t("slots-location-video") }}{% endif %}{% elif event_type.location_type == "webhook_auto" %}{% if meeting_webhook_label %}{{ meeting_webhook_label }}{% else %}{{ t("slots-location-video") }}{% endif %}{% elif event_type.location_type == "link" %}{{ t("slots-location-video") }}{% elif event_type.location_type == "phone" %}{{ t("slots-location-phone") }}{% else %}{{ event_type.location_type }}{% endif %}</span>
+          <span>{% if event_type.location_type == "jitsi_auto" %}{% if meeting_jitsi_label %}{{ meeting_jitsi_label }}{% else %}{{ t("slots-location-video") }}{% endif %}{% elif event_type.location_type == "webhook_auto" %}{% if meeting_webhook_label %}{{ meeting_webhook_label }}{% else %}{{ t("slots-location-video") }}{% endif %}{% elif event_type.location_type == "google_meet" %}{{ t("slots-location-google-meet") }}{% elif event_type.location_type == "link" %}{{ t("slots-location-video") }}{% elif event_type.location_type == "phone" %}{{ t("slots-location-phone") }}{% else %}{{ event_type.location_type }}{% endif %}</span>
         {% endif %}
+      </div>
+      {% endif %}
+      {% if booking_window is defined and booking_window.notice and not booking_window.expired %}
+      <div class="slots-info-meta-item">
+        <span class="slots-info-meta-icon">{{ ph.icon("calendar-blank", 15) }}</span>
+        <span>{{ booking_window.notice }}</span>
       </div>
       {% endif %}
     </div>
 
     {% if tz_options is defined and tz_options %}
     <div class="slots-info-settings">
+      {% if embed_fixed_tz is defined and embed_fixed_tz %}
+      {# The owner fixed the timezone to the event's own: no picker (so no browser auto-detect either), just a note. #}
       <div class="slots-info-setting">
-        <label for="tz-select" class="slots-info-setting-label">&#127760; {{ t("slots-tz-label") }}</label>
+        <span class="slots-info-setting-label slots-info-setting-note" id="tz-fixed-note">{{ ph.icon("globe", 14) }} {{ t("slots-tz-fixed", tz=embed_tz_label) }}</span>
+      </div>
+      {% else %}
+      <div class="slots-info-setting">
+        <label for="tz-select" class="slots-info-setting-label">{{ ph.icon("globe", 14) }} {{ t("slots-tz-label") }}</label>
         <select id="tz-select">
-          {% for tz in tz_options %}
-            <option value="{{ tz.value }}" {% if tz.selected %}selected{% endif %}>{{ tz.label }}</option>
+          {% for group in tz_options %}
+            <optgroup label="{{ group.label }}">
+            {% for tz in group.options %}
+              <option value="{{ tz.value }}"{% if tz.selected %} selected{% endif %}>{{ tz.label }}</option>
+            {% endfor %}
+            </optgroup>
           {% endfor %}
         </select>
       </div>
+      {% endif %}
+      {% if not (embed_time_format is defined and embed_time_format) %}
       <div class="slots-info-setting">
-        <label class="slots-info-setting-label">&#128336; {{ t("slots-time-format-label") }}</label>
+        <label class="slots-info-setting-label">{{ ph.icon("clock", 14) }} {{ t("slots-time-format-label") }}</label>
         <div id="time-format-toggle" class="time-format-toggle">
           <button type="button" data-format="24">24h</button>
           <button type="button" data-format="12">12h</button>
         </div>
       </div>
+      {% endif %}
     </div>
     {% endif %}
   </div>
 
+  {% if booking_window is defined and booking_window.expired %}
+  <!-- The bookable date range has ended: no calendar, no calendar data. -->
+  <div class="slots-main">
+    <div class="slot-empty" style="padding: 3rem 1rem;">
+      <div class="slot-empty-icon">&#128197;</div>
+      <div>{{ t("slots-no-longer-bookable") }}</div>
+    </div>
+  </div>
+  {% else %}
   <!-- Calendar data (extractable by AJAX) -->
   <script type="application/json" id="calendar-data">
   {
@@ -813,6 +915,7 @@
     },
     "availableDates": { {% for d in available_dates %}"{{ d }}":true{% if not loop.last %},{% endif %}{% endfor %} },
     "firstWeekday": {{ first_weekday }},
+    "weekStartDay": {{ week_start | default(1) }},
     "daysInMonth": {{ days_in_month }},
     "todayDate": "{{ today_date }}",
     "monthYear": "{{ month_year }}",
@@ -821,15 +924,21 @@
     "prevMonth": "{% if prev_month is defined and prev_month %}{{ prev_month }}{% endif %}",
     "hasNextMonth": {% if next_month is defined and next_month %}true{% else %}false{% endif %},
     "nextMonth": "{% if next_month is defined and next_month %}{{ next_month }}{% endif %}",
+    "firstBookableDate": "{% if booking_window is defined %}{{ booking_window.first_date }}{% endif %}",
+    "lastBookableDate": "{% if booking_window is defined %}{{ booking_window.last_date }}{% endif %}",
     "defaultCalendarView": "{{ default_calendar_view | default(value='month') }}",
     "deferredLoad": {% if deferred_load is defined and deferred_load %}true{% else %}false{% endif %},
+    "lang": {{ (lang | default('en')) | html_lang | tojson }},
     "i18n": {
       "selectDate": {{ t("slots-select-date") | tojson }},
+      "inviteRequired": {{ t("slots-invite-required-title") | tojson }},
       "noTimesMonth": {{ t("slots-no-times-month") | tojson }},
       "noTimesDay": {{ t("slots-no-times-day") | tojson }},
       "clickHighlighted": {{ t("slots-click-highlighted") | tojson }},
       "noAvailabilityParticipants": {{ t("slots-no-availability-participants") | tojson }},
       "weekMore": {{ t("slots-week-more") | tojson }},
+      "offsetNoteDay": {{ t("slots-offset-note-day") | tojson }},
+      "offsetNoteRange": {{ t("slots-offset-note-range") | tojson }},
       "weekdays": [
         {{ t("slots-weekday-sun") | tojson }},
         {{ t("slots-weekday-mon") | tojson }},
@@ -893,13 +1002,13 @@
       <!-- Month calendar panel -->
       <div class="cal-panel">
         <div class="cal-weekdays">
-          <div class="cal-weekday"><span class="cal-weekday-full">{{ t("slots-weekday-mon") }}</span><span class="cal-weekday-short">{{ t("slots-weekday-mon-short") }}</span></div>
-          <div class="cal-weekday"><span class="cal-weekday-full">{{ t("slots-weekday-tue") }}</span><span class="cal-weekday-short">{{ t("slots-weekday-tue-short") }}</span></div>
-          <div class="cal-weekday"><span class="cal-weekday-full">{{ t("slots-weekday-wed") }}</span><span class="cal-weekday-short">{{ t("slots-weekday-wed-short") }}</span></div>
-          <div class="cal-weekday"><span class="cal-weekday-full">{{ t("slots-weekday-thu") }}</span><span class="cal-weekday-short">{{ t("slots-weekday-thu-short") }}</span></div>
-          <div class="cal-weekday"><span class="cal-weekday-full">{{ t("slots-weekday-fri") }}</span><span class="cal-weekday-short">{{ t("slots-weekday-fri-short") }}</span></div>
-          <div class="cal-weekday"><span class="cal-weekday-full">{{ t("slots-weekday-sat") }}</span><span class="cal-weekday-short">{{ t("slots-weekday-sat-short") }}</span></div>
-          <div class="cal-weekday"><span class="cal-weekday-full">{{ t("slots-weekday-sun") }}</span><span class="cal-weekday-short">{{ t("slots-weekday-sun-short") }}</span></div>
+          {% set weekday_keys = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] %}
+          {% for offset in range(7) %}
+          {% set day = weekday_keys[((week_start | default(1)) + offset) % 7] %}
+          {% set full_key = "slots-weekday-" ~ day %}
+          {% set short_key = full_key ~ "-short" %}
+          <div class="cal-weekday" data-weekday="{{ ((week_start | default(1)) + offset) % 7 }}"><span class="cal-weekday-full">{{ t(full_key) }}</span><span class="cal-weekday-short">{{ t(short_key) }}</span></div>
+          {% endfor %}
         </div>
 
         <div class="cal-grid" id="cal-grid"></div>
@@ -910,6 +1019,7 @@
         <div class="slot-panel-header">
           <div class="slot-panel-title" id="slot-panel-title">{{ t("slots-select-date") }}</div>
         </div>
+        <div class="slot-offset-note" id="slot-offset-note" hidden></div>
         <div class="slot-list" id="slot-list">
           {% if deferred_load is defined and deferred_load %}
           <div class="slot-empty" id="deferred-loader" style="display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.75rem; padding: 3rem 1rem;">
@@ -932,6 +1042,7 @@
       <div class="column-view" id="column-view"></div>
     </div>
   </div>
+  {% endif %}
 </div>
 
 <script>
@@ -944,6 +1055,21 @@
   var slotData = calData.slotData;
   var availableDates = calData.availableDates;
   var firstWeekday = calData.firstWeekday;
+  var weekStartDay = calData.weekStartDay;
+  // A preference can change while this page is open. AJAX responses must
+  // update the headings and week anchor together with the month grid offset.
+  function updateCalendarLayout(newData) {
+    firstWeekday = newData.firstWeekday;
+    if (newData.weekStartDay === weekStartDay) return;
+    weekStartDay = newData.weekStartDay;
+    weekStart = null;
+    var headers = document.querySelector('.cal-weekdays');
+    Array.from(headers.children).sort(function(a, b) {
+      return (Number(a.dataset.weekday) + 7 - weekStartDay) % 7 -
+        (Number(b.dataset.weekday) + 7 - weekStartDay) % 7;
+    }).forEach(function(day) { headers.appendChild(day); });
+  }
+
   var daysInMonth = calData.daysInMonth;
   var todayDate = calData.todayDate;
   var monthYear = calData.monthYear;
@@ -964,12 +1090,139 @@
   // chrome-stripped embed flow.
   var embedSuffix = decHtml("{{ embed_qs_amp | default('') }}");
 
-  var format = localStorage.getItem('calrs_time_format') || '24';
+  // An embed whose owner fixed the format wins over the visitor's stored
+  // choice, and is never written back to localStorage.
+  var format = {{ (embed_time_format | default("")) | tojson }} || localStorage.getItem('calrs_time_format') || '24';
   var i18n = calData.i18n || {};
   var dayLabels = i18n.weekdays || ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  var inviteTitle = String(i18n.inviteRequired || 'Booking requires an invite link').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
   function formatTime(t) {
     return format === '12' ? calrsFormat12h(t) : t;
+  }
+
+  // UTC offset note (#265). The picker labels each zone with today's
+  // offset, so on a day past a clock change the label is an hour off. These
+  // helpers find that case and say so above the times. Offsets are read in
+  // en-US, whose shortOffset reads "GMT+2" (plain "GMT" at zero), and shown
+  // as "UTC+2", "UTC+0" like the picker labels. A browser without
+  // shortOffset support shows no note. English dates use en-GB, so the
+  // change day reads "25 October".
+  var pageLang = calData.lang || 'en';
+  if (pageLang === 'en') pageLang = 'en-GB';
+  var offsetFmt = null;
+  try {
+    offsetFmt = new Intl.DateTimeFormat('en-US', { timeZone: guestTz || 'UTC', timeZoneName: 'shortOffset' });
+  } catch (e) { offsetFmt = null; }
+
+  function offsetAt(ms) {
+    var parts = offsetFmt.formatToParts(new Date(ms));
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i].type === 'timeZoneName') return normalizeOffset(parts[i].value);
+    }
+    return '';
+  }
+
+  // "GMT+2" -> "UTC+2"; "GMT", "GMT+0", "UTC" -> "UTC+0", as the server
+  // labels a zone at zero offset.
+  function normalizeOffset(label) {
+    var s = label.replace(/^(GMT|UTC)/, 'UTC');
+    return /^UTC([+-]0(:00)?)?$/.test(s) ? 'UTC+0' : s;
+  }
+
+  function offsetMinutes(label) {
+    var m = /([+-])(\d+)(?::(\d+))?/.exec(label);
+    if (!m) return 0;
+    var v = parseInt(m[2], 10) * 60 + (m[3] ? parseInt(m[3], 10) : 0);
+    return m[1] === '-' ? -v : v;
+  }
+
+  function utcNoon(ds) {
+    var p = ds.split('-');
+    return Date.UTC(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10), 12);
+  }
+
+  // Offset in force at local noon on a YYYY-MM-DD day of the guest's zone.
+  function dayOffset(ds) {
+    var noon = utcNoon(ds);
+    return offsetAt(noon - offsetMinutes(offsetAt(noon)) * 60000);
+  }
+
+  function shiftDay(ds, n) {
+    return new Date(utcNoon(ds) + n * 86400000).toISOString().slice(0, 10);
+  }
+
+  // A clock-change day in the page language ("25 October", "25 octobre").
+  function changeLabel(c) {
+    var opts = { day: 'numeric', month: 'long', timeZone: 'UTC' };
+    if (c.change.slice(0, 4) !== todayDate.slice(0, 4)) opts.year = 'numeric';
+    try { return new Intl.DateTimeFormat(pageLang, opts).format(new Date(utcNoon(c.change))); }
+    catch (e) { return c.change; }
+  }
+
+  // For the first of `dates` whose offset differs from the one in force
+  // now, returns that day, its offset and the day the clocks changed (the
+  // first day of the run of days with that offset). Null when none differs.
+  function offsetChange(dates) {
+    if (!offsetFmt) return null;
+    var now = offsetAt(Date.now());
+    for (var i = 0; i < dates.length; i++) {
+      var ds = dates[i];
+      if (ds < todayDate) continue;
+      var off = dayOffset(ds);
+      if (off === now) continue;
+      var change = ds;
+      for (var n = 0; n < 400 && change > todayDate; n++) {
+        var prev = shiftDay(change, -1);
+        if (dayOffset(prev) !== off) break;
+        change = prev;
+      }
+      return { date: ds, offset: off, change: change };
+    }
+    return null;
+  }
+
+  // Note for one selected day (month view). The day reads like the panel
+  // title just above it ("Mon 26"). On the change day itself the times
+  // before the change keep the old offset, so that day gets the range
+  // wording ("Clocks change on 25 October: from then on...").
+  function dayOffsetNote(ds) {
+    var c = offsetChange([ds]);
+    if (c && c.change === ds) return rangeNoteText(c);
+    if (!c || !i18n.offsetNoteDay) return '';
+    var weekday = dayLabels[new Date(utcNoon(ds)).getUTCDay()];
+    return i18n.offsetNoteDay
+      .replace('%1', weekday + ' ' + parseInt(ds.slice(8), 10))
+      .replace('%2', c.offset)
+      .replace('%3', changeLabel(c));
+  }
+
+  function rangeNoteText(c) {
+    if (!i18n.offsetNoteRange) return '';
+    return i18n.offsetNoteRange.replace('%1', changeLabel(c)).replace('%2', c.offset);
+  }
+
+  // Note for a range of days (week and column views). Both pass only their
+  // days with times, so the note follows the first bookable day past a
+  // change, as the month view does for the selected day.
+  function rangeOffsetNote(dates) {
+    var c = offsetChange(dates);
+    return c ? rangeNoteText(c) : '';
+  }
+
+  function prependOffsetNote(container, text) {
+    if (!text) return;
+    var note = document.createElement('div');
+    note.className = 'slot-offset-note';
+    note.textContent = text;
+    container.insertBefore(note, container.firstChild);
+  }
+
+  function showDayOffsetNote(text) {
+    var el = document.getElementById('slot-offset-note');
+    if (!el) return;
+    el.textContent = text;
+    el.hidden = !text;
   }
 
   // Time format toggle
@@ -1021,6 +1274,9 @@
   // Build calendar grid
   var grid = document.getElementById('cal-grid');
   var selectedDate = null;
+  // Set when a day was activated from the keyboard: the grid it rebuilds
+  // (a month change) takes the focus back, which the old cell took with it.
+  var refocusGrid = false;
 
   function buildCalendar() {
     grid.innerHTML = '';
@@ -1030,27 +1286,60 @@
     var myYear = parseInt(myParts[0], 10);
     var myMonth = parseInt(myParts[1], 10);
 
-    // Previous month trailing days
-    var prevMonthLastDay = new Date(myYear, myMonth - 1, 0).getDate();
-    for (var i = 0; i < firstWeekday; i++) {
-      var pd = prevMonthLastDay - firstWeekday + 1 + i;
-      var cell = document.createElement('div');
-      cell.className = 'cal-cell other-month';
-      cell.textContent = pd;
-      grid.appendChild(cell);
+    var pm = myMonth - 1, py = myYear;
+    if (pm < 1) { pm = 12; py--; }
+    var nm = myMonth + 1, ny = myYear;
+    if (nm > 12) { nm = 1; ny++; }
+    function ym(y, m) { return y + '-' + (m < 10 ? '0' : '') + m; }
+
+    // A day is bookable only with a time left: a day whose times a booking
+    // frequency cap removed is still listed in availableDates.
+    function dayHasSlots(dateStr) {
+      return !!availableDates[dateStr] && (slotData[dateStr] || []).length > 0;
     }
 
-    // Current month days
-    for (var d = 1; d <= daysInMonth; d++) {
-      var dateStr = monthYear + '-' + (d < 10 ? '0' : '') + d;
+    // A cell that does something is reachable and usable from the keyboard.
+    function makeActionable(cell, action, rebuilds) {
+      cell.tabIndex = 0;
+      cell.setAttribute('role', 'button');
+      // Read out as the whole date: the number alone does not say the month.
+      try {
+        var p = cell.dataset.date.split('-');
+        cell.setAttribute('aria-label', new Intl.DateTimeFormat(document.documentElement.lang || undefined, { dateStyle: 'full' }).format(new Date(+p[0], +p[1] - 1, +p[2])));
+      } catch (e) {}
+      cell.addEventListener('click', action);
+      cell.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          refocusGrid = !!rebuilds;
+          action();
+        }
+      });
+    }
+
+    // One day cell. Spill-over days of the neighbouring months read like this
+    // month's (the slot window covers the whole grid): bookable ones select the
+    // day, the others jump to their month.
+    function addDay(year, month, d, otherMonth) {
+      var dateStr = ym(year, month) + '-' + (d < 10 ? '0' : '') + d;
       var cell = document.createElement('div');
-      cell.className = 'cal-cell';
+      cell.className = 'cal-cell' + (otherMonth ? ' other-month' : '');
       cell.textContent = d;
       cell.dataset.date = dateStr;
+      // Name the neighbouring month once, on its first day shown.
+      if (otherMonth && dateStr >= todayDate && (month === nm ? d === 1 : !grid.querySelector('.cal-month-tag'))) {
+        var tag = document.createElement('span');
+        tag.className = 'cal-month-tag';
+        tag.setAttribute('aria-hidden', 'true');
+        try {
+          tag.textContent = new Intl.DateTimeFormat(document.documentElement.lang || undefined, { month: 'short' }).format(new Date(year, month - 1, 1));
+        } catch (e) { tag.textContent = ''; }
+        cell.appendChild(tag);
+      }
 
       if (dateStr < todayDate) {
         cell.classList.add('past');
-      } else if (availableDates[dateStr]) {
+      } else if (dayHasSlots(dateStr)) {
         cell.classList.add('has-slots');
       }
 
@@ -1059,58 +1348,56 @@
       }
 
       if (cell.classList.contains('has-slots')) {
-        cell.addEventListener('click', (function(ds) {
-          return function() { selectDay(ds); };
-        })(dateStr));
+        makeActionable(cell, function() { selectDay(dateStr); });
+      } else if (otherMonth && dateStr >= todayDate &&
+                 (month === nm ? calData.hasNextMonth : hasPrevMonth)) {
+        cell.classList.add('to-month');
+        makeActionable(cell, function() { navigateMonth(year, month); }, true);
       }
 
       grid.appendChild(cell);
+    }
+
+    // Previous month trailing days
+    var prevMonthLastDay = new Date(myYear, myMonth - 1, 0).getDate();
+    for (var i = 0; i < firstWeekday; i++) {
+      addDay(py, pm, prevMonthLastDay - firstWeekday + 1 + i, true);
+    }
+
+    // Current month days
+    for (var d = 1; d <= daysInMonth; d++) {
+      addDay(myYear, myMonth, d, false);
     }
 
     // Next month leading days to fill the grid
     var totalCells = firstWeekday + daysInMonth;
     var remaining = (7 - (totalCells % 7)) % 7;
     for (var i = 1; i <= remaining; i++) {
-      var cell = document.createElement('div');
-      cell.className = 'cal-cell other-month';
-      cell.textContent = i;
-      grid.appendChild(cell);
+      addDay(ny, nm, i, true);
     }
-
-    // Other-month day click handlers
-    grid.querySelectorAll('.cal-cell.other-month').forEach(function(cell) {
-      cell.style.cursor = 'pointer';
-      var dayNum = parseInt(cell.textContent, 10);
-      var isPrev = dayNum > 15;
-      if (isPrev && !hasPrevMonth) {
-        cell.style.cursor = 'default';
-        return;
-      }
-      cell.addEventListener('click', function() {
-        if (isPrev) {
-          var pm = myMonth - 1, py = myYear;
-          if (pm < 1) { pm = 12; py--; }
-          navigateMonth(py, pm);
-        } else {
-          var nm = myMonth + 1, ny = myYear;
-          if (nm > 12) { nm = 1; ny++; }
-          navigateMonth(ny, nm);
-        }
-      });
-    });
 
     // Auto-select first available date
     var firstAvail = null;
+    // availableDates can hold days outside this month (the week grid's
+    // spill-over, or months merged by the week view): only pick one shown here.
     for (var key in availableDates) {
+      if (key.indexOf(monthYear + '-') !== 0 || !dayHasSlots(key)) continue;
       if (!firstAvail || key < firstAvail) firstAvail = key;
     }
     if (firstAvail) selectDay(firstAvail);
     else clearSlotPanel();
+
+    if (refocusGrid) {
+      refocusGrid = false;
+      var focusCell = grid.querySelector('.cal-cell.selected') || grid.querySelector('.cal-cell[tabindex]');
+      if (focusCell) focusCell.focus();
+    }
   }
 
   function clearSlotPanel() {
     var titleEl = document.getElementById('slot-panel-title');
     if (titleEl) titleEl.textContent = i18n.selectDate || 'Select a date';
+    showDayOffsetNote('');
     var listEl = document.getElementById('slot-list');
     if (listEl) listEl.innerHTML = '<div class="slot-empty"><div class="slot-empty-icon">&#128197;</div><div>' + (i18n.noTimesMonth || 'No available times this month') + '</div></div>';
   }
@@ -1134,9 +1421,11 @@
     var slots = slotData[dateStr];
 
     if (!slots || slots.length === 0) {
+      showDayOffsetNote('');
       listEl.innerHTML = '<div class="slot-empty"><div class="slot-empty-icon">&#128347;</div><div>' + (i18n.noTimesDay || 'No available times this day') + '</div></div>';
       return;
     }
+    showDayOffsetNote(dayOffsetNote(dateStr));
 
     var html = '';
     for (var i = 0; i < slots.length; i++) {
@@ -1155,7 +1444,7 @@
       if (canBook) {
         html += '<a href="' + href + '" class="slot-pill">' + formatTime(s.start) + '</a>';
       } else {
-        html += '<span class="slot-pill" title="Booking requires an invite link" style="cursor: default; opacity: 0.85;">' + formatTime(s.start) + '</span>';
+        html += '<span class="slot-pill" title="' + inviteTitle + '" style="cursor: default; opacity: 0.85;">' + formatTime(s.start) + '</span>';
       }
     }
     listEl.innerHTML = html;
@@ -1184,12 +1473,14 @@
       if (!newDataEl) { window.location.href = url; return; }
 
       var newData = JSON.parse(newDataEl.textContent);
+      updateCalendarLayout(newData);
       slotData = newData.slotData;
       availableDates = newData.availableDates;
-      firstWeekday = newData.firstWeekday;
       daysInMonth = newData.daysInMonth;
       monthYear = newData.monthYear;
       hasPrevMonth = newData.hasPrevMonth;
+      // A month change from the month or column view re-anchors the week view.
+      weekStart = null;
 
       // Keep calData in sync so all views see fresh state
       calData.monthLabel = newData.monthLabel;
@@ -1313,30 +1604,55 @@
     return href;
   }
 
+  // First day of the week shown in the week view. It is anchored once (on the
+  // week containing today, or the 1st of a future month) and then moved by
+  // whole weeks. Deriving it from monthYear plus an offset broke as soon as
+  // a week navigation loaded another month, since monthYear moved the base.
+  var weekStart = null;
+
   function getWeekDates() {
-    // Get the week containing today (or first available date if today is before this month)
-    var parts = monthYear.split('-');
-    var year = parseInt(parts[0], 10);
-    var month = parseInt(parts[1], 10);
+    if (!weekStart) {
+      var parts = monthYear.split('-');
+      var year = parseInt(parts[0], 10);
+      var month = parseInt(parts[1], 10);
 
-    // Find a good starting date: today if in this month, else first of month
-    var todayParts = todayDate.split('-');
-    var startDate;
-    if (parseInt(todayParts[0]) === year && parseInt(todayParts[1]) === month) {
-      startDate = new Date(year, month - 1, parseInt(todayParts[2]));
-    } else {
-      startDate = new Date(year, month - 1, 1);
+      // Find a good starting date: today if in this month, else first of month
+      var todayParts = todayDate.split('-');
+      var anchor;
+      if (parseInt(todayParts[0]) === year && parseInt(todayParts[1]) === month) {
+        anchor = new Date(year, month - 1, parseInt(todayParts[2]));
+      } else {
+        anchor = new Date(year, month - 1, 1);
+      }
+      // A bookable date range starting later this month: open on its week.
+      if (calData.firstBookableDate) {
+        var fb = new Date(calData.firstBookableDate + 'T00:00:00');
+        if (fb.getFullYear() === year && fb.getMonth() === month - 1 && fb > anchor) anchor = fb;
+      }
+
+      // Agendas.pt: open on the first week that has availability, so the
+      // visitor does not land on an empty week (past weekdays, a weekend).
+      var anchorStr = anchor.getFullYear() + '-' + (anchor.getMonth() < 9 ? '0' : '') + (anchor.getMonth() + 1) + '-' + (anchor.getDate() < 10 ? '0' : '') + anchor.getDate();
+      var firstAvailKey = Object.keys(availableDates).filter(function(k) {
+        return k >= anchorStr && k >= todayDate && !!availableDates[k] && (slotData[k] || []).length > 0;
+      }).sort()[0];
+      if (firstAvailKey) {
+        var fa = new Date(firstAvailKey + 'T00:00:00');
+        var anchorWeekEnd = new Date(anchor);
+        anchorWeekEnd.setDate(anchorWeekEnd.getDate() + 6 - (anchor.getDay() + 7 - weekStartDay) % 7);
+        if (fa > anchorWeekEnd) anchor = fa;
+      }
+
+      // Go back to the configured first day, keeping local date arithmetic.
+      var offset = (anchor.getDay() + 7 - weekStartDay) % 7;
+      anchor.setDate(anchor.getDate() - offset);
+      weekStart = anchor;
     }
-
-    // Go back to Monday
-    var dow = startDate.getDay();
-    var mondayOffset = dow === 0 ? -6 : 1 - dow;
-    startDate.setDate(startDate.getDate() + mondayOffset);
 
     var dates = [];
     for (var i = 0; i < 7; i++) {
-      var d = new Date(startDate);
-      d.setDate(startDate.getDate() + i);
+      var d = new Date(weekStart);
+      d.setDate(weekStart.getDate() + i);
       var ds = d.getFullYear() + '-' + (d.getMonth() < 9 ? '0' : '') + (d.getMonth() + 1) + '-' + (d.getDate() < 10 ? '0' : '') + d.getDate();
       dates.push({ date: d, dateStr: ds, day: d.getDate(), weekday: shortDays[d.getDay()] });
     }
@@ -1345,10 +1661,7 @@
 
   function buildWeekView() {
     var dates = getWeekDates();
-    ensureMonthsForWeek(dates, function() { renderWeekView(dates); });
-  }
 
-  function renderWeekView(dates) {
     // Update shared header title and nav for week view
     var titleEl = document.getElementById('cal-header-title');
     if (titleEl) {
@@ -1385,7 +1698,7 @@
         if (canBook) {
           html += '<a href="' + buildSlotHref(slots[j]) + '" class="week-slot-pill"' + hidden + '>' + formatTime(slots[j].start) + '</a>';
         } else {
-          html += '<span class="week-slot-pill"' + hidden + ' title="Booking requires an invite link" style="cursor: default; opacity: 0.85;">' + formatTime(slots[j].start) + '</span>';
+          html += '<span class="week-slot-pill"' + hidden + ' title="' + inviteTitle + '" style="cursor: default; opacity: 0.85;">' + formatTime(slots[j].start) + '</span>';
         }
       }
       if (slots.length > maxVisible) {
@@ -1395,6 +1708,9 @@
     }
     html += '</div>';
     weekViewEl.innerHTML = html;
+    prependOffsetNote(weekViewEl, rangeOffsetNote(dates.filter(function(d) {
+      return (slotData[d.dateStr] || []).length > 0;
+    }).map(function(d) { return d.dateStr; })));
 
     // Wire "+N more" expand buttons
     weekViewEl.querySelectorAll('[data-week-expand]').forEach(function(btn) {
@@ -1418,7 +1734,10 @@
     prevWeekStart.setDate(prevWeekStart.getDate() - 7);
     var prevWeekEnd = new Date(prevWeekStart);
     prevWeekEnd.setDate(prevWeekEnd.getDate() + 6);
-    var checkDate = new Date(todayDate + 'T00:00:00');
+    // Earliest bookable day: today, or the start of the bookable date range.
+    var earliest = todayDate;
+    if (calData.firstBookableDate && calData.firstBookableDate > earliest) earliest = calData.firstBookableDate;
+    var checkDate = new Date(earliest + 'T00:00:00');
 
     if (prevWeekEnd >= checkDate) {
       var prevBtn = document.createElement('a');
@@ -1426,8 +1745,10 @@
       prevBtn.innerHTML = '&larr;';
       prevBtn.addEventListener('click', function(e) {
         e.preventDefault();
-        weekOffset -= 7;
-        buildWeekView();
+        var targetDate = new Date(dates[0].date);
+        targetDate.setDate(targetDate.getDate() - 7);
+        weekStart = targetDate;
+        ensureMonthLoaded(targetDate, function() { buildWeekView(); });
       });
       nav.appendChild(prevBtn);
     } else {
@@ -1437,94 +1758,32 @@
       nav.appendChild(s);
     }
 
-    // Next week
-    var nextBtn = document.createElement('a');
-    nextBtn.href = '#';
-    nextBtn.innerHTML = '&rarr;';
-    nextBtn.addEventListener('click', function(e) {
-      e.preventDefault();
-      weekOffset += 7;
-      buildWeekView();
-    });
-    nav.appendChild(nextBtn);
-  }
-
-  var weekOffset = 0;
-
-  // Open the week view on the first week that actually has availability, so the
-  // visitor doesn't land on an empty current week (past weekdays / weekend).
-  (function () {
-    var keys = Object.keys(availableDates).filter(function (k) { return k >= todayDate; }).sort();
-    if (!keys.length) return;
-    function mondayOf(y, m, d) {
-      var x = new Date(y, m - 1, d);
-      var dow = x.getDay();
-      x.setDate(x.getDate() + (dow === 0 ? -6 : 1 - dow));
-      x.setHours(0, 0, 0, 0);
-      return x;
+    // Next week: gated like the month view's arrow, so a booking horizon
+    // stops week paging too. Allowed while the next week starts in the
+    // loaded month, or in the next month when the server says it exists,
+    // and never past the last bookable day (end of the bookable date range).
+    var nextWeekStart = new Date(dates[6].date);
+    nextWeekStart.setDate(nextWeekStart.getDate() + 1);
+    var nextWeekMonth = nextWeekStart.getFullYear() + '-' + (nextWeekStart.getMonth() < 9 ? '0' : '') + (nextWeekStart.getMonth() + 1);
+    var canGoNext = nextWeekMonth === monthYear ||
+      (calData.hasNextMonth && calData.nextMonth === nextWeekMonth);
+    var lastDate = calData.lastBookableDate ? new Date(calData.lastBookableDate + 'T00:00:00') : null;
+    if (canGoNext && (!lastDate || nextWeekStart <= lastDate)) {
+      var nextBtn = document.createElement('a');
+      nextBtn.href = '#';
+      nextBtn.innerHTML = '&rarr;';
+      nextBtn.addEventListener('click', function(e) {
+        e.preventDefault();
+        weekStart = nextWeekStart;
+        ensureMonthLoaded(nextWeekStart, function() { buildWeekView(); });
+      });
+      nav.appendChild(nextBtn);
+    } else {
+      var n = document.createElement('span');
+      n.className = 'disabled';
+      n.innerHTML = '&rarr;';
+      nav.appendChild(n);
     }
-    var tp = todayDate.split('-');
-    var fp = keys[0].split('-');
-    var tm = mondayOf(parseInt(tp[0], 10), parseInt(tp[1], 10), parseInt(tp[2], 10));
-    var fm = mondayOf(parseInt(fp[0], 10), parseInt(fp[1], 10), parseInt(fp[2], 10));
-    var off = Math.round((fm - tm) / (7 * 86400000));
-    // weekOffset is measured in DAYS elsewhere (getWeekDates adds it to a date;
-    // the prev/next buttons step it by 7), so convert whole weeks to days.
-    if (off > 0) weekOffset = off * 7;
-  })();
-
-  // Override getWeekDates to use offset, anchored on *today* so week
-  // navigation is independent of which month's data is currently loaded
-  // (fixes empty days when a week straddles a month boundary).
-  getWeekDates = function() {
-    var tp = todayDate.split('-');
-    var startDate = new Date(parseInt(tp[0], 10), parseInt(tp[1], 10) - 1, parseInt(tp[2], 10));
-    var dow = startDate.getDay();
-    var mondayOffset = dow === 0 ? -6 : 1 - dow;
-    startDate.setDate(startDate.getDate() + mondayOffset + weekOffset);
-
-    var dates = [];
-    for (var i = 0; i < 7; i++) {
-      var d = new Date(startDate);
-      d.setDate(startDate.getDate() + i);
-      var ds = d.getFullYear() + '-' + (d.getMonth() < 9 ? '0' : '') + (d.getMonth() + 1) + '-' + (d.getDate() < 10 ? '0' : '') + d.getDate();
-      dates.push({ date: d, dateStr: ds, day: d.getDate(), weekday: shortDays[d.getDay()] });
-    }
-    return dates;
-  };
-
-  // Slot data is fetched per month. Track loaded months and merge any that a
-  // given week spans, without disturbing the month-grid view's own state.
-  var loadedMonths = {};
-  loadedMonths[monthYear] = true;
-  function ymOf(d) {
-    return d.getFullYear() + '-' + (d.getMonth() < 9 ? '0' : '') + (d.getMonth() + 1);
-  }
-  function loadMonthData(ym, cb) {
-    if (loadedMonths[ym]) { cb(); return; }
-    var url = basePath + '?month=' + ym;
-    if (guestTz) url += '&tz=' + encodeURIComponent(guestTz);
-    if (inviteToken) url += '&invite=' + encodeURIComponent(inviteToken);
-    url += embedSuffix;
-    fetch(url).then(function(r) { return r.text(); }).then(function(html) {
-      var doc = new DOMParser().parseFromString(html, 'text/html');
-      var el = doc.getElementById('calendar-data');
-      if (el) {
-        var nd = JSON.parse(el.textContent);
-        for (var k in nd.slotData) { slotData[k] = nd.slotData[k]; }
-        for (var k in nd.availableDates) { availableDates[k] = nd.availableDates[k]; }
-        loadedMonths[ym] = true;
-      }
-      cb();
-    }).catch(function() { cb(); });
-  }
-  // Ensure every month the given week spans is loaded, then run cb.
-  function ensureMonthsForWeek(dates, cb) {
-    var m1 = ymOf(dates[0].date);
-    var m2 = ymOf(dates[6].date);
-    loadMonthData(m1, function() {
-      if (m2 !== m1) { loadMonthData(m2, cb); } else { cb(); }
-    });
   }
 
   // Ensure data is loaded for the month containing targetDate
@@ -1547,6 +1806,7 @@
       if (!newDataEl) { cb(); return; }
 
       var newData = JSON.parse(newDataEl.textContent);
+      updateCalendarLayout(newData);
       // Merge slot data (keep existing months, add new)
       for (var key in newData.slotData) {
         slotData[key] = newData.slotData[key];
@@ -1556,7 +1816,6 @@
       }
       // Update month-specific state
       monthYear = newData.monthYear;
-      firstWeekday = newData.firstWeekday;
       daysInMonth = newData.daysInMonth;
       hasPrevMonth = newData.hasPrevMonth;
       calData.monthLabel = newData.monthLabel;
@@ -1610,7 +1869,7 @@
           if (canBook) {
             html += '<a href="' + buildSlotHref(d.slots[j]) + '" class="column-slot-pill">' + formatTime(d.slots[j].start) + '</a>';
           } else {
-            html += '<span class="column-slot-pill" title="Booking requires an invite link" style="cursor: default; opacity: 0.85;">' + formatTime(d.slots[j].start) + '</span>';
+            html += '<span class="column-slot-pill" title="' + inviteTitle + '" style="cursor: default; opacity: 0.85;">' + formatTime(d.slots[j].start) + '</span>';
           }
         }
         html += '</div></div>';
@@ -1618,6 +1877,8 @@
       html += '</div>';
     }
     columnViewEl.innerHTML = html;
+    // `dates` holds only the days with times, the same rule as the week view.
+    prependOffsetNote(columnViewEl, rangeOffsetNote(dates.map(function(d) { return d.dateStr; })));
   }
 
   // Update shared nav for month/column views (month-level prev/next)
@@ -1704,16 +1965,16 @@
     });
   }
 
-  // Open on the first month that actually has availability, so the month grid
-  // and column/list views don't land on an empty current month (the week view
-  // self-corrects via its own offset). Only when slots are already known
-  // (non-deferred) and the first available date is in a later month.
+  // Agendas.pt: open on the first month that has availability, so the
+  // month grid and the column view do not land on an empty current month.
+  // Only when the slots are already known (not loaded after the page).
   if (!calData.deferredLoad) {
-    var availKeys = Object.keys(availableDates).filter(function (k) { return k >= todayDate; }).sort();
+    var availKeys = Object.keys(availableDates).filter(function(k) {
+      return k >= todayDate && !!availableDates[k] && (slotData[k] || []).length > 0;
+    }).sort();
     if (availKeys.length) {
       var fp = availKeys[0].split('-');
-      var firstYm = fp[0] + '-' + fp[1];
-      if (firstYm !== monthYear) {
+      if (fp[0] + '-' + fp[1] !== monthYear) {
         navigateMonth(parseInt(fp[0], 10), parseInt(fp[1], 10));
       }
     }
@@ -1739,6 +2000,7 @@
       if (!newDataEl) throw new Error('calendar-data block not found in response');
 
       var newData = JSON.parse(newDataEl.textContent);
+      updateCalendarLayout(newData);
       slotData = newData.slotData;
       availableDates = newData.availableDates;
 
@@ -1748,7 +2010,11 @@
       // Update loading spinner with appropriate message
       var loader = document.getElementById('deferred-loader');
       if (loader) {
-        var hasSlots = Object.keys(availableDates).length > 0;
+        // The payload also covers the edge weeks of neighbouring months
+        // (#228); only dates in the displayed month are highlighted.
+        var hasSlots = Object.keys(availableDates).some(function(k) {
+          return k.indexOf(monthYear + '-') === 0;
+        });
         if (hasSlots) {
           loader.innerHTML = '<div class="slot-empty-icon">&#128197;</div><div>' + (i18n.clickHighlighted || 'Click a highlighted date to see available times') + '</div>';
         } else {
