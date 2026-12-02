@@ -523,7 +523,7 @@ pub(super) async fn writeback_details(
                 CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END, \
                 u.name, COALESCE(u.booking_email, u.email), \
                 COALESCE(NULLIF(b.meeting_url, ''), et.location_value), et.id, \
-                et.reminder_minutes, b.language, u.language, a.user_id, et.title \
+                et.reminder_minutes, b.language, u.language, a.user_id, COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = CASE b.language WHEN 'de-formal' THEN 'de' ELSE b.language END)), ''), et.title) \
          FROM bookings b \
          JOIN event_types et ON et.id = b.event_type_id \
          LEFT JOIN accounts a ON a.id = et.account_id \

@@ -158,7 +158,7 @@ pub(super) async fn approve_booking_by_token(
     #[allow(clippy::type_complexity)]
     let booking: Option<(String, String, String, String, String, String, String, String, String, Option<String>, Option<String>, String, Option<String>, String, Option<String>, String)> =
         sqlx::query_as(
-            "SELECT b.id, b.uid, b.guest_name, b.guest_email, CASE b.time_version WHEN 1 THEN b.start_at ELSE rtrim(b.start_at, 'Z') END AS start_at, CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END AS end_at, et.title, a.user_id, u.name, et.location_value, b.cancel_token, COALESCE(b.guest_timezone, 'UTC'), b.reschedule_token, b.event_type_id, b.guest_phone, et.sms_phone_mode
+            "SELECT b.id, b.uid, b.guest_name, b.guest_email, CASE b.time_version WHEN 1 THEN b.start_at ELSE rtrim(b.start_at, 'Z') END AS start_at, CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END AS end_at, COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = CASE b.language WHEN 'de-formal' THEN 'de' ELSE b.language END)), ''), et.title), a.user_id, u.name, et.location_value, b.cancel_token, COALESCE(b.guest_timezone, 'UTC'), b.reschedule_token, b.event_type_id, b.guest_phone, et.sms_phone_mode
              FROM bookings b
              JOIN event_types et ON et.id = b.event_type_id
              JOIN accounts a ON a.id = et.account_id
@@ -615,7 +615,7 @@ pub(super) async fn decline_booking_by_token(
         String,
         String,
     )> = sqlx::query_as(
-        "SELECT b.id, b.guest_name, b.guest_email, CASE b.time_version WHEN 1 THEN b.start_at ELSE rtrim(b.start_at, 'Z') END AS start_at, CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END AS end_at, et.title, u.name, COALESCE(u.booking_email, u.email), COALESCE(b.guest_timezone, 'UTC'), et.id
+        "SELECT b.id, b.guest_name, b.guest_email, CASE b.time_version WHEN 1 THEN b.start_at ELSE rtrim(b.start_at, 'Z') END AS start_at, CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END AS end_at, COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = CASE b.language WHEN 'de-formal' THEN 'de' ELSE b.language END)), ''), et.title), u.name, COALESCE(u.booking_email, u.email), COALESCE(b.guest_timezone, 'UTC'), et.id
              FROM bookings b
              JOIN event_types et ON et.id = b.event_type_id
              JOIN accounts a ON a.id = et.account_id
@@ -2810,7 +2810,7 @@ pub(super) async fn host_request_reschedule(
         String,
     )> = sqlx::query_as(
         "SELECT b.id, b.uid, b.guest_name, b.guest_email, CASE b.time_version WHEN 1 THEN b.start_at ELSE rtrim(b.start_at, 'Z') END AS start_at, CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END AS end_at,
-                    et.title, COALESCE(b.guest_timezone, 'UTC'), et.id
+                    COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = CASE b.language WHEN 'de-formal' THEN 'de' ELSE b.language END)), ''), et.title), COALESCE(b.guest_timezone, 'UTC'), et.id
              FROM bookings b
              JOIN event_types et ON et.id = b.event_type_id
              JOIN accounts a ON a.id = et.account_id
@@ -3061,7 +3061,7 @@ pub(super) async fn claim_booking_form(
 
     // Fetch booking details for display
     let booking: Option<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT et.title, b.guest_name, b.guest_email, CASE b.time_version WHEN 1 THEN b.start_at ELSE rtrim(b.start_at, 'Z') END AS start_at, CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END AS end_at, u.name \
+        "SELECT COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = CASE b.language WHEN 'de-formal' THEN 'de' ELSE b.language END)), ''), et.title), b.guest_name, b.guest_email, CASE b.time_version WHEN 1 THEN b.start_at ELSE rtrim(b.start_at, 'Z') END AS start_at, CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END AS end_at, u.name \
              FROM bookings b \
              JOIN event_types et ON et.id = b.event_type_id \
              LEFT JOIN users u ON u.id = b.assigned_user_id \
@@ -3306,7 +3306,7 @@ pub(super) async fn claim_booking(
         Option<String>,
         String,
     )> = sqlx::query_as(
-        "SELECT et.title, b.guest_name, b.guest_email, CASE b.time_version WHEN 1 THEN b.start_at ELSE rtrim(b.start_at, 'Z') END AS start_at, CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END AS end_at, b.uid, \
+        "SELECT COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = CASE b.language WHEN 'de-formal' THEN 'de' ELSE b.language END)), ''), et.title), b.guest_name, b.guest_email, CASE b.time_version WHEN 1 THEN b.start_at ELSE rtrim(b.start_at, 'Z') END AS start_at, CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END AS end_at, b.uid, \
              COALESCE(b.guest_timezone, 'UTC'), a.user_id, et.location_value, b.event_type_id \
              FROM bookings b \
              JOIN event_types et ON et.id = b.event_type_id \

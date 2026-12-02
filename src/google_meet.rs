@@ -1219,7 +1219,7 @@ async fn booking_details_for_meet(
         Option<String>,
     )> = sqlx::query_as(
         "SELECT b.uid, b.guest_name, b.guest_email, CASE b.time_version WHEN 1 THEN b.start_at ELSE rtrim(b.start_at, 'Z') END AS start_at, CASE b.time_version WHEN 1 THEN b.end_at ELSE rtrim(b.end_at, 'Z') END AS end_at,
-                et.title, et.timezone, et.reminder_minutes, b.organizer_name, b.organizer_email
+                COALESCE(NULLIF(TRIM((SELECT etl.title FROM event_type_translations etl WHERE etl.event_type_id = et.id AND etl.lang = CASE b.language WHEN 'de-formal' THEN 'de' ELSE b.language END)), ''), et.title), et.timezone, et.reminder_minutes, b.organizer_name, b.organizer_email
          FROM bookings b
          JOIN event_types et ON et.id = b.event_type_id
          WHERE b.id = ?",

@@ -234,3 +234,62 @@ async fn reserved_names_cannot_be_usernames() {
         assert!(RESERVED_TOP_LEVEL.contains(&name), "{name}");
     }
 }
+
+/// The guest reads reminders (and every later email about the booking) with
+/// the event type title in the language they booked in, not the host's.
+#[tokio::test]
+async fn reminders_use_the_title_in_the_booking_language() {
+    let pool = setup_test_db().await;
+    let (_user_id, _account_id, et_id) = seed_test_data(&pool).await;
+    sqlx::query(
+        "UPDATE event_types SET title = 'Reunião', default_lang = 'pt', reminder_minutes = 60 WHERE id = ?",
+    )
+    .bind(&et_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO event_type_translations (event_type_id, lang, title) VALUES (?, 'en', 'Meeting')",
+    )
+    .bind(&et_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (i, (lang, email)) in [
+        ("en", "en@example.com"),
+        ("pt", "pt@example.com"),
+        ("fr", "fr@example.com"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = Utc::now() + Duration::minutes(30 + i as i64);
+        sqlx::query(
+            "INSERT INTO bookings (id, event_type_id, uid, guest_name, guest_email, guest_timezone, start_at, end_at, status, cancel_token, reschedule_token, language, time_version) \
+             VALUES (?, ?, ?, 'Guest', ?, 'UTC', ?, ?, 'confirmed', ?, ?, ?, 1)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&et_id)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(email)
+        .bind(start.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .bind((start + Duration::minutes(30)).format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(lang)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let due = crate::web::notify::due_reminders(&pool, Utc::now()).await;
+    let title_for = |email: &str| {
+        due.iter()
+            .find(|r| r.2 == email)
+            .map(|r| r.6.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(title_for("en@example.com"), "Meeting");
+    assert_eq!(title_for("pt@example.com"), "Reunião");
+    // No French translation: the base title.
+    assert_eq!(title_for("fr@example.com"), "Reunião");
+}

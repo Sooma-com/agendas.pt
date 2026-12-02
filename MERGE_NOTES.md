@@ -233,10 +233,15 @@ Limitações conhecidas:
 - `auth::generate_missing_usernames` (upstream) pode gerar um nome reservado (p. ex. `about`)
   a partir de um email; só o formulário das definições o recusa. Um nome reservado responde
   404 nas rotas de utilizador, nunca mostra a página de outra coisa.
-- O título do tipo de evento aparece no idioma do convidado nas páginas, na confirmação, no
-  `.ics` ("Adicionar ao calendário"), nos emails da marcação, do cancelamento e do
-  reagendamento pelo convidado (como no fork). Os lembretes, as expirações e os emails
-  disparados pelo anfitrião continuam com o título base, como no fork.
+- Título do tipo de evento (decisão do Manuel, 2026-12-02: idioma do cliente, não do
+  anfitrião): em tudo o que diz respeito a uma marcação, o título é o da tradução no idioma
+  guardado na marcação (`bookings.language`), com o título base como recurso. Isto cobre a
+  página de confirmação, o `.ics`, os emails de marcação, aprovação, recusa, expiração,
+  cancelamento (pelo convidado, pelo anfitrião, pela agenda e pela CLI), reagendamento e
+  pedido de nova hora, os lembretes, os SMS, a reivindicação, o evento escrito na agenda e o
+  Google Meet. Os textos dos emails ao convidado já seguiam o idioma da marcação (upstream);
+  os emails ao anfitrião mantêm os textos no idioma do anfitrião, com o título no idioma do
+  cliente. O payload dos webhooks e a API mantêm o título base (dados, não comunicação).
 - `scripts/check-migrations.sh` falha neste PR (contra `origin/main` porque renomeia
   migrations lançadas; contra `v2.0.0` porque `20260901…` é anterior à migration mais recente
   do upstream). É o que se pretende: a ordem diferente entre uma base nova (migrations do fork
