@@ -4070,7 +4070,7 @@ async fn troubleshoot_names_an_unsupported_recurrence() {
     let body = body_string(response).await;
     assert!(body.contains("Odd-Rule"), "{body}");
     assert!(
-        body.contains("a repeat rule calrs cannot read, counted as busy from its start"),
+        body.contains("a repeat rule Agendas.pt cannot read, counted as busy from its start"),
         "{body}"
     );
 }

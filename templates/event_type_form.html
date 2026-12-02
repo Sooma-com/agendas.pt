@@ -1,9 +1,16 @@
 {% extends "dashboard_base.html" %}
 
-{% block title %}{% if editing %}{{ t("etf-heading-edit") }}{% else %}{{ t("etf-heading-new") }}{% endif %} — Agendas.pt{% endblock %}
+{% block title %}{% if editing %}{{ t("etf-heading-edit") }}{% else %}{{ t("etf-heading-new") }}{% endif %}, Agendas.pt{% endblock %}
 
 {% block main_class %}has-cards{% endblock %}
 {% block dashboard_content %}
+{#- Agendas.pt: without the language context (a page rendered by upstream
+    code that does not pass it) the form shows one plain title and description. -#}
+{% if form_languages is not defined or not form_languages %}
+{% set form_languages = [{"code": "default", "label": "", "is_default": true}] %}
+{% set form_titles = {"default": form_title | default("")} %}
+{% set form_descriptions = {"default": form_description | default("")} %}
+{% endif %}
 {% import "partials/icons.html" as ic %}
 <style>
   .i18n-field .i18n-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.4rem; }

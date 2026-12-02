@@ -495,6 +495,30 @@ fn local_time_lines(
 ) -> Option<(String, String, String)> {
     use chrono::{Offset, TimeZone};
     let tz: Tz = tz_name.trim().parse().ok()?;
+    // A host on UTC gains nothing from a TZID: keep the plain UTC form.
+    if tz
+        .offset_from_utc_date(&chrono::Utc::now().date_naive())
+        .fix()
+        .local_minus_utc()
+        == 0
+        && matches!(
+            tz.name(),
+            "UTC"
+                | "Etc/UTC"
+                | "Etc/UCT"
+                | "UCT"
+                | "GMT"
+                | "Etc/GMT"
+                | "Universal"
+                | "Etc/Universal"
+                | "Zulu"
+                | "Etc/Zulu"
+                | "Etc/GMT0"
+                | "GMT0"
+        )
+    {
+        return None;
+    }
     let parse = |s: &str| NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ").ok();
     let start = tz.from_utc_datetime(&parse(dtstart_utc)?);
     let end = tz.from_utc_datetime(&parse(dtend_utc)?);

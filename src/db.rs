@@ -79,14 +79,8 @@ const FORK_MIGRATION_RENAMES: [(&str, &str); 13] = [
         "061_event_type_translations",
         "20260901000004_event_type_translations",
     ),
-    (
-        "062_user_translations",
-        "20260901000005_user_translations",
-    ),
-    (
-        "063_team_translations",
-        "20260901000006_team_translations",
-    ),
+    ("062_user_translations", "20260901000005_user_translations"),
+    ("063_team_translations", "20260901000006_team_translations"),
     (
         "064_team_translation_name",
         "20260901000007_team_translation_name",
@@ -94,7 +88,10 @@ const FORK_MIGRATION_RENAMES: [(&str, &str); 13] = [
     ("065_resources", "058_resources"),
     ("066_resource_sync_error", "059_resource_sync_error"),
     ("067_resource_teams", "060_resource_teams"),
-    ("068_booking_unique_per_member", "061_booking_unique_per_member"),
+    (
+        "068_booking_unique_per_member",
+        "061_booking_unique_per_member",
+    ),
     ("069_sms_notifications", "062_sms_notifications"),
     ("070_booking_horizon", "063_booking_horizon"),
 ];
@@ -129,7 +126,11 @@ async fn rename_fork_migrations(pool: &SqlitePool) -> Result<()> {
             continue;
         }
         if recorded.contains(new) {
-            tracing::warn!(old, new, "fork migration already recorded under its new name");
+            tracing::warn!(
+                old,
+                new,
+                "fork migration already recorded under its new name"
+            );
             continue;
         }
         sqlx::query("UPDATE _migrations SET name = ? WHERE name = ?")

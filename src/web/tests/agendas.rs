@@ -5,7 +5,6 @@
 
 use super::*;
 
-
 /// Every static first path segment a route uses must be reserved, or a user
 /// could take it as a username and shadow (or be shadowed by) that route.
 #[test]

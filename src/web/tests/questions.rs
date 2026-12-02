@@ -494,7 +494,7 @@ fn notes_follow_the_notes_mode() {
 
 #[test]
 fn refusals_name_the_question_in_every_language() {
-    for lang in ["en", "fr", "de", "de-formal", "pl"] {
+    for lang in ["en", "fr", "de", "de-formal", "pt"] {
         let m = Refusal::Required("Plate".into()).message(lang);
         assert!(m.contains("Plate"), "{lang}: {m}");
     }
@@ -594,7 +594,7 @@ fn answers_are_written_out_per_reader() {
         value: "AB-123".into(),
         ..Default::default()
     };
-    assert_eq!(answer_display(&text, "pl", AnswerReader::Host), "AB-123");
+    assert_eq!(answer_display(&text, "pt", AnswerReader::Host), "AB-123");
 }
 
 /// The editor's refusals reach Fluent through a variable, out of the Rust
@@ -619,7 +619,7 @@ fn every_editor_refusal_is_translated() {
     let src = include_str!("../questions.rs");
     for key in keys {
         assert!(src.contains(&format!("\"{key}\"")), "{key} is not used");
-        for lang in ["en", "fr", "de", "es", "it", "pl", "et", "pt", "nl"] {
+        for lang in ["en", "fr", "de", "es", "it", "pt"] {
             let text = EditorError { key, position: 3 }.message(lang);
             assert_ne!(text, key, "{lang}: {key} missing");
         }
@@ -809,7 +809,7 @@ async fn the_legacy_route_stores_the_answers() {
     let csrf = "csrf-q-legacy";
     let response = app
         .oneshot(post_form_unauthed(
-            "/test-meeting/book",
+            "/testuser/test-meeting/book",
             csrf,
             &format!("{}{}", book_body(csrf), answer_fields(&qs)),
         ))
@@ -1019,7 +1019,7 @@ async fn the_editor_saves_the_questions_of_a_personal_event_type() {
     )
     .await;
     assert!(page.contains("How should we meet?"));
-    assert!(page.contains(r#"href="&#x2f;u&#x2f;testuser&#x2f;test-meeting""#));
+    assert!(page.contains(r#"href="&#x2f;testuser&#x2f;test-meeting""#));
 
     // A form posted without the editor leaves them alone.
     let body = format!(

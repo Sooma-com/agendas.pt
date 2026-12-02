@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}{{ team_name }} — Agendas.pt{% endblock %}
+{% block title %}{{ team_name }}, Agendas.pt{% endblock %}
 {% block head %}{% include "partials/landing_head.html" %}{% endblock %}
 {% block content %}
 {% set invite_q = ("?invite=" ~ (invite_token | urlencode)) if (invite_token is defined and invite_token) else "" %}

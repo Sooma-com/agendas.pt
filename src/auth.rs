@@ -3747,7 +3747,7 @@ mod tests {
             ("en", "auth-sso-unverified"),
             ("fr", "auth-sso-no-account"),
             ("de", "auth-error-email-domain"),
-            ("ru", "auth-sso-no-email"),
+            ("pt", "auth-sso-no-email"),
         ] {
             let response = sso_refusal_page(&env, lang, key, false);
             assert_eq!(response.status(), StatusCode::FORBIDDEN);

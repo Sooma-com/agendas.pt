@@ -82,8 +82,7 @@ fn guest_sender_name_puts_host_ahead_of_configured_name() {
 fn guest_sender_name_joins_in_the_email_language() {
     let via = |lang: &str| guest_sender_name(lang, "Bob", Some("Acme")).unwrap();
     assert_eq!(via("de"), "Bob über Acme");
-    assert_eq!(via("et"), "Bob Acme kaudu");
-    assert_eq!(via("pl"), "Bob przez Acme");
+    assert_eq!(via("pt"), "Bob via Acme");
     // Every shipped locale keeps both names, so no translation can drop
     // the host or the instance from the header.
     for (lang, _) in crate::i18n::supported_with_labels() {

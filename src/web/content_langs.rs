@@ -146,7 +146,7 @@ pub(super) fn color_from_initials(initials: &str) -> String {
 
 /// A form's text for `lang` in one of its per-language fields, trimmed,
 /// `None` when blank.
-fn field<'a>(value: Option<&'a str>) -> Option<&'a str> {
+fn field(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
@@ -418,15 +418,13 @@ pub(super) async fn posted_et_lang_context(
 
 /// Whether an event type follows its owner's default schedule.
 pub(super) async fn follows_default_availability(pool: &SqlitePool, et_id: &str) -> bool {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT follow_default_availability FROM event_types WHERE id = ?",
-    )
-    .bind(et_id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .is_some_and(|v| v != 0)
+    sqlx::query_scalar::<_, i64>("SELECT follow_default_availability FROM event_types WHERE id = ?")
+        .bind(et_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|v| v != 0)
 }
 
 /// The translated title and description of an event type in `lang`, each

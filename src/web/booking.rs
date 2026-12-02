@@ -1824,6 +1824,11 @@ pub(super) async fn handle_booking_for_user(
     Query(embed): Query<EmbedParams>,
     Form(form): Form<BookForm>,
 ) -> Response {
+    // Agendas.pt: a reserved first segment is a route of its own that did
+    // not match (e.g. `/.well-known/<unknown>`), never a user's page.
+    if RESERVED_TOP_LEVEL.contains(&username.as_str()) {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
     if let Err(resp) = verify_csrf_token(&headers, &form._csrf) {
         return resp;
     }

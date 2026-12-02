@@ -1561,7 +1561,7 @@ async fn user_booking_post_respects_bookable_range() {
 #[tokio::test]
 async fn legacy_booking_post_respects_bookable_range() {
     let (app, pool, _, et_id) = setup_test_app().await;
-    assert_booking_respects_range(app, &pool, &et_id, "/test-meeting/book").await;
+    assert_booking_respects_range(app, &pool, &et_id, "/testuser/test-meeting/book").await;
 }
 
 #[tokio::test]
@@ -1587,13 +1587,8 @@ async fn dynamic_group_booking_post_respects_bookable_range() {
         .execute(&pool)
         .await
         .unwrap();
-    assert_booking_respects_range(
-        app,
-        &pool,
-        &et_id,
-        "/testuser+seconduser/test-meeting/book",
-    )
-    .await;
+    assert_booking_respects_range(app, &pool, &et_id, "/testuser+seconduser/test-meeting/book")
+        .await;
 }
 
 #[tokio::test]

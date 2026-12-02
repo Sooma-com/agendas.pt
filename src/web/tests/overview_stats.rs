@@ -780,17 +780,12 @@ fn day_sentence_tells_the_next_meeting_and_the_requests() {
         sentence(None, 0, 3),
         "Nothing is booked in the next 14 days. 3 requests are waiting for your answer."
     );
-    // Polish needs few and many.
-    let pl = |pending| ov::day_sentence("pl", today, None, 0, pending);
+    // European Portuguese (Agendas.pt).
+    let pt = |pending| ov::day_sentence("pt", today, None, 0, pending);
     assert!(
-        pl(2).ends_with("2 prośby czekają na twoją odpowiedź."),
+        pt(2).ends_with("2 pedidos estão à espera da sua resposta."),
         "{}",
-        pl(2)
-    );
-    assert!(
-        pl(5).ends_with("5 próśb czeka na twoją odpowiedź."),
-        "{}",
-        pl(5)
+        pt(2)
     );
     // Formal German addresses the reader with Sie.
     assert_eq!(
@@ -1447,7 +1442,7 @@ async fn unreadable_recurrence_is_marked_and_links_the_troubleshoot_view() {
         .get_attr("tip")
         .unwrap()
         .to_string()
-        .starts_with("14:00\u{2013}15:00, Repeating event calrs cannot read. "));
+        .starts_with("14:00\u{2013}15:00, Repeating event Agendas.pt cannot read. "));
 }
 
 /// The bookings page's Upcoming section is paged: a day link opens the

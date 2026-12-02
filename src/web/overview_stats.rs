@@ -568,10 +568,10 @@ pub(super) async fn fetch_day_bookings(
     .bind(user_id)
     .bind(user_id)
     .bind(&hi)
-        .bind(&lo)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+    .bind(&lo)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
     // The Upcoming section of the bookings page is paged: where each
     // listed confirmed booking sits there, in one query.
     let listed_ids: Vec<&str> = rows

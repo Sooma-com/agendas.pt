@@ -681,17 +681,21 @@ pub(super) async fn update_source(
         .into_response();
     }
 
-    if let Err(e) = crate::caldav::validate_caldav_url(&url) {
-        return render_source_edit_form(
-            &state,
-            &auth_user,
-            &source_id,
-            &name,
-            &url,
-            &username,
-            &e.to_string(),
-        )
-        .into_response();
+    // Agendas.pt: the URL is the stored one, never posted, so it is not
+    // validated again here (every request still goes through net_guard).
+    if url != previous_url {
+        if let Err(e) = crate::caldav::validate_caldav_url(&url) {
+            return render_source_edit_form(
+                &state,
+                &auth_user,
+                &source_id,
+                &name,
+                &url,
+                &username,
+                &e.to_string(),
+            )
+            .into_response();
+        }
     }
 
     // Resolve the password we'll actually use for the test + storage.

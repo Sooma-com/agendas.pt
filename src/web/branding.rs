@@ -794,7 +794,6 @@ pub(super) fn avatar_upload_error(query: &std::collections::HashMap<String, Stri
         .unwrap_or_default()
 }
 
-
 pub(super) async fn serve_favicon(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let custom = tokio::fs::read(state.data_dir.join(FAVICON_FILE))
         .await

@@ -69,13 +69,8 @@ async fn edit_source_form_renders_prefilled() {
         "should render in editing mode"
     );
     assert!(body.contains("My Source"), "name pre-filled");
-    // minijinja escapes '/' as '&#x2f;' in attribute values; check both the
-    // host and a path segment (which won't include slashes).
-    assert!(body.contains("example.com"), "url host pre-filled");
-    assert!(
-        body.contains("dav") && body.contains("old"),
-        "url path pre-filled"
-    );
+    // Agendas.pt: the URL is fixed (Sooma CalDAV) and not shown.
+    assert!(!body.contains("name=\"url\""), "no URL field");
     assert!(body.contains("olduser"), "username pre-filled");
     assert!(
         body.contains("Leave blank to keep existing"),
@@ -111,7 +106,8 @@ async fn update_source_changes_fields_and_keeps_password_when_blank() {
             .await
             .unwrap();
     assert_eq!(row.0, "Renamed");
-    assert_eq!(row.1, "https://192.0.2.10/dav/new/");
+    // Agendas.pt: a posted URL is ignored; the source keeps its own.
+    assert_eq!(row.1, "https://example.com/dav/old/");
     assert_eq!(row.2, "newuser");
     // Decrypt the stored blob and confirm the password is unchanged.
     let pw = crate::crypto::decrypt_password(&[0u8; 32], &row.3)
@@ -193,7 +189,7 @@ async fn update_source_404_for_other_user_source() {
 /// A validation error re-renders the form with the connect cards as they
 /// are, not as "not configured".
 #[tokio::test]
-async fn source_form_error_keeps_the_microsoft_card_configured() {
+async fn source_form_error_keeps_the_sooma_form() {
     let (app, pool, session, _) = setup_test_app().await;
     crate::microsoft_oauth::save_config(
         &pool,
@@ -215,7 +211,10 @@ async fn source_form_error_keeps_the_microsoft_card_configured() {
         .await
         .unwrap();
     let body = body_string(response).await;
-    assert!(body.contains("action=\"/dashboard/sources/microsoft/connect\""));
+    // Agendas.pt: the add form is Sooma CalDAV only, with no Microsoft card;
+    // the error page keeps that form.
+    assert!(!body.contains("action=\"/dashboard/sources/microsoft/connect\""));
+    assert!(body.contains("name=\"username\""));
 }
 
 /// A callback that fails (here a state that was never issued) renders the

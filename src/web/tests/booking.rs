@@ -107,16 +107,6 @@ fn the_guest_cap_message_pluralises_per_locale() {
             "{lang} dropped the count from the plural form: {two}"
         );
     }
-
-    // Polish selects a third category at 5. Its wording coincides with the
-    // `few` form here (both take the genitive plural after "najwyżej"), so
-    // the property worth pinning is that the variant exists and resolves,
-    // not that it reads differently.
-    let many = cap(5, "pl");
-    assert!(
-        !many.contains('{') && many.contains('5'),
-        "pl `many` variant did not resolve: {many}"
-    );
 }
 
 // --- validate_date_not_too_far tests ---
@@ -670,7 +660,11 @@ async fn legacy_booking_post_creates_booking() {
         csrf, date_str
     );
     let response = app
-        .oneshot(post_form_unauthed("/test-meeting/book", csrf, &body))
+        .oneshot(post_form_unauthed(
+            "/testuser/test-meeting/book",
+            csrf,
+            &body,
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -1021,7 +1015,7 @@ async fn legacy_booking_post_rejects_beyond_horizon() {
     let csrf = "csrf-horizon-legacy";
     let response = app
         .oneshot(post_form_unauthed(
-            "/test-meeting/book",
+            "/testuser/test-meeting/book",
             csrf,
             &book_body(csrf),
         ))
@@ -1064,7 +1058,7 @@ async fn booking_post_outside_the_range_says_which_side() {
         let response = app
             .clone()
             .oneshot(post_form_unauthed(
-                "/test-meeting/book",
+                "/testuser/test-meeting/book",
                 csrf,
                 &book_body(csrf),
             ))
@@ -1087,7 +1081,7 @@ async fn legacy_booking_post_allowed_when_horizon_null() {
     let csrf = "csrf-horizon-legacy-null";
     let response = app
         .oneshot(post_form_unauthed(
-            "/test-meeting/book",
+            "/testuser/test-meeting/book",
             csrf,
             &book_body(csrf),
         ))
@@ -1247,28 +1241,22 @@ async fn group_booking_post_rejects_beyond_horizon() {
 // time outside an override's custom hours, by POSTing straight to the
 // booking route. The page hid both; the server took them.
 
-/// The four public booking routes a guest can POST to.
+/// The public booking routes a guest can POST to.
 #[derive(Clone, Copy, Debug)]
 enum BookRoute {
     User,
-    Legacy,
     Team,
     DynamicGroup,
 }
 
-const ALL_BOOK_ROUTES: [BookRoute; 4] = [
-    BookRoute::User,
-    BookRoute::Legacy,
-    BookRoute::Team,
-    BookRoute::DynamicGroup,
-];
+// Agendas.pt: no legacy `/{slug}` route; the user route is at the root.
+const ALL_BOOK_ROUTES: [BookRoute; 3] = [BookRoute::User, BookRoute::Team, BookRoute::DynamicGroup];
 
 /// A fresh app for `route`: (app, pool, POST uri, event type it books).
 async fn app_for_route(route: BookRoute) -> (Router, SqlitePool, &'static str, String) {
     let (app, pool, _, et_id) = setup_test_app().await;
     match route {
         BookRoute::User => (app, pool, "/testuser/test-meeting/book", et_id),
-        BookRoute::Legacy => (app, pool, "/test-meeting/book", et_id),
         BookRoute::Team => {
             let (_, team_et_id) = seed_team_event_type(&pool).await;
             (app, pool, "/team/horizon-team/team-sync/book", team_et_id)

@@ -1,7 +1,13 @@
 {% extends "dashboard_base.html" %}
-{% block title %}{{ team_name }} {{ t("team-settings-page-title") }} — Agendas.pt{% endblock %}
+{% block title %}{{ team_name }} {{ t("team-settings-page-title") }}, Agendas.pt{% endblock %}
 {% block main_class %}has-cards{% endblock %}
 {% block dashboard_content %}
+{#- Agendas.pt: fallbacks when the content-language context is missing. -#}
+{% if desc_languages is not defined or not desc_languages %}
+{% set desc_languages = [{"code": "default", "label": "", "is_default": true}] %}
+{% set form_names = {"default": team_name | default("")} %}
+{% set form_descs = {"default": team_description | default("")} %}
+{% endif %}
 {% import "partials/icons.html" as ic %}
 <a href="/dashboard/teams" class="page-back">{{ ic.icon("arrow-left", 14) }}{{ t("teams-heading") }}</a>
 <header class="page-header">

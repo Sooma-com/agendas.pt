@@ -76,12 +76,12 @@ use booking_notes::*;
 use branding::*;
 pub(crate) use calendar_push::resource_delete_booking;
 use calendar_push::*;
-use content_langs::*;
 pub(crate) use calendar_push::{
     booking_additional_attendees, booking_attendee_languages, booking_guest_input,
     booking_ics_sequence, with_invite_holders, GuestInput,
 };
 pub(crate) use calendar_push::{caldav_delete_booking, claimant_delete_booking};
+use content_langs::*;
 use dashboard::*;
 use directory::*;
 use event_types::*;
@@ -1416,6 +1416,9 @@ pub async fn create_router(
         // slash is trimmed for every route by `NormalizePath` in `main.rs`.
         .route("/u/{*rest}", get(redirect_u_prefix))
         .route("/{username}", get(user_profile))
+        // Behind `calrs serve` the trailing slash is trimmed by `NormalizePath`
+        // first; this keeps the router right on its own (and in tests).
+        .route("/{username}/", get(redirect_user_profile_trailing_slash))
         .route("/{username}/{slug}", get(show_slots_for_user))
         .route(
             "/{username}/{slug}/book",

@@ -569,13 +569,15 @@ async fn router_with_data_dir() -> (Router, TestDataDir) {
 }
 
 #[tokio::test]
-async fn favicon_defaults_to_the_crab() {
+async fn favicon_defaults_to_the_sooma_icon() {
+    // Agendas.pt: the Sooma icon instead of upstream's crab.
     let (app, _) = router_with_data_dir().await;
     for uri in ["/favicon", "/favicon.ico"] {
         let response = app.clone().oneshot(get(uri)).await.unwrap();
         assert_eq!(response.status().as_u16(), 200, "{uri}");
-        assert_eq!(response.headers()["content-type"], "image/svg+xml", "{uri}");
-        assert!(body_string(response).await.contains("🦀"), "{uri}");
+        assert_eq!(response.headers()["content-type"], "image/x-icon", "{uri}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..4], &[0, 0, 1, 0], "{uri}: an ICO file");
     }
 }
 
@@ -593,15 +595,14 @@ async fn uploaded_favicon_is_served_with_its_sniffed_type() {
 }
 
 /// A stored file that is not a recognised image (left over, or written by
-/// hand) must not be served as one: the crab is served instead.
+/// hand) must not be served as one: the default icon is served instead.
 #[tokio::test]
-async fn unrecognised_favicon_file_falls_back_to_the_crab() {
+async fn unrecognised_favicon_file_falls_back_to_the_default_icon() {
     let (app, data_dir) = router_with_data_dir().await;
     std::fs::write(data_dir.join(FAVICON_FILE), b"<svg onload=alert(1)>").unwrap();
 
     let response = app.oneshot(get("/favicon")).await.unwrap();
-    assert_eq!(response.headers()["content-type"], "image/svg+xml");
-    assert!(body_string(response).await.contains("🦀"));
+    assert_eq!(response.headers()["content-type"], "image/x-icon");
 }
 
 #[tokio::test]
@@ -609,10 +610,13 @@ async fn pages_link_the_favicon_route() {
     let (app, _, _, _) = setup_test_app().await;
     let response = app.oneshot(get("/auth/login")).await.unwrap();
     let html = body_string(response).await;
+    // Agendas.pt: the favicon set (the .ico route serves an uploaded
+    // favicon too).
     assert!(
-        html.contains(r#"<link rel="icon" href="/favicon">"#),
+        html.contains(r#"<link rel="icon" href="/favicon.ico" sizes="any">"#),
         "{html}"
     );
+    assert!(html.contains(r#"<link rel="manifest" href="/site.webmanifest">"#));
 }
 
 #[tokio::test]

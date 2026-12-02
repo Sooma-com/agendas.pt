@@ -459,7 +459,7 @@ async fn settings_validation_error_keeps_the_submitted_fields() {
     // them matches what the seeded row holds.
     let body = format!(
         "_csrf={}&name=&username=testuser&title=Head+of+Demos&bio=Runs+the+demo+rota\
-             &booking_email=demo%40example.com&timezone=Europe%2FParis&language=fr",
+             &booking_email=demo%40example.com&timezone=Europe%2FParis&default_language=fr",
         csrf
     );
     let response = app

@@ -991,7 +991,7 @@ async fn new_booking_emails_the_host_in_their_saved_language() {
     let csrf = "csrf-209-host-lang";
     let response = app
         .oneshot(post_form_unauthed(
-            "/test-meeting/book",
+            "/testuser/test-meeting/book",
             csrf,
             &book_body(csrf),
         ))
@@ -1252,7 +1252,10 @@ async fn guest_cancel_emails_in_the_booking_language() {
             .unwrap(),
     )
     .await;
-    assert!(page.contains("<html lang=\"fr\">"), "{page}");
+    assert!(
+        page.contains("<html lang=\"fr\" translate=\"no\">"),
+        "{page}"
+    );
 
     let csrf = "csrf-cancel-lang";
     let response = app
@@ -1270,7 +1273,10 @@ async fn guest_cancel_emails_in_the_booking_language() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let done = body_string(response).await;
-    assert!(done.contains("<html lang=\"fr\">"), "{done}");
+    assert!(
+        done.contains("<html lang=\"fr\" translate=\"no\">"),
+        "{done}"
+    );
 
     let guest = mail_to(&mails, "guest@test.com").await;
     assert!(guest.contains("Bonjour Guest,"), "{guest}");

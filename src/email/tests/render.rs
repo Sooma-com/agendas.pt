@@ -154,9 +154,18 @@ fn generate_ics_caldav_local_writes_the_host_zone() {
     };
 
     let ics = generate_ics_caldav_local(&details, "Europe/Lisbon");
-    assert!(ics.contains("DTSTART;TZID=Europe/Lisbon:20260710T090000"), "{ics}");
-    assert!(ics.contains("DTEND;TZID=Europe/Lisbon:20260710T093000"), "{ics}");
-    assert!(!ics.contains("DTSTART:"), "no UTC DTSTART beside the local one");
+    assert!(
+        ics.contains("DTSTART;TZID=Europe/Lisbon:20260710T090000"),
+        "{ics}"
+    );
+    assert!(
+        ics.contains("DTEND;TZID=Europe/Lisbon:20260710T093000"),
+        "{ics}"
+    );
+    assert!(
+        !ics.contains("DTSTART:2026"),
+        "no UTC DTSTART beside the local one"
+    );
     assert!(ics.contains("BEGIN:VTIMEZONE"));
     assert!(ics.contains("TZID:Europe/Lisbon"));
     // Lisbon is UTC+1 (WEST) in July.
@@ -169,7 +178,7 @@ fn generate_ics_caldav_local_writes_the_host_zone() {
     assert!(paris.contains("DTSTART;TZID=Europe/Paris:20260710T100000"));
 
     // Empty or unknown zone: the UTC form (Paris is UTC+2 in July).
-    for tz in ["", "Not/AZone"] {
+    for tz in ["", "Not/AZone", "UTC"] {
         let fallback = generate_ics_caldav_local(&details, tz);
         assert!(fallback.contains("DTSTART:20260710T080000Z"), "{tz}");
         assert!(!fallback.contains("TZID="), "{tz}");

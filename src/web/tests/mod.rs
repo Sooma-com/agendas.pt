@@ -5,8 +5,8 @@
 use super::*;
 
 mod admin;
-mod agendas;
 mod admin_stats;
+mod agendas;
 mod api;
 mod api_answers;
 mod api_doc;

@@ -232,7 +232,10 @@ pub(super) async fn team_profile_page(
     let translations = et_translations_for(&state.pool, &et_ids_ref, lang).await;
     // Agendas.pt: faces in booking priority order on the first meeting
     // listed (highest weight first, as a guest would be routed), then by name.
-    let first_et_id = event_types.first().map(|row| row.5.clone()).unwrap_or_default();
+    let first_et_id = event_types
+        .first()
+        .map(|row| row.5.clone())
+        .unwrap_or_default();
 
     // A capped set of faces and how many there are in all: a public page
     // never lists a large team in full.
@@ -258,18 +261,19 @@ pub(super) async fn team_profile_page(
     .await
     .unwrap_or_default();
 
-    let member_ctx = |(id, name, ap, username): &(String, String, Option<String>, Option<String>)| {
-        let initials = compute_initials(name);
-        context! {
-            id => id,
-            name => name,
-            first_name => first_name(name),
-            has_avatar => ap.is_some(),
-            color => color_from_initials(&initials),
-            initials => initials,
-            username => username,
-        }
-    };
+    let member_ctx =
+        |(id, name, ap, username): &(String, String, Option<String>, Option<String>)| {
+            let initials = compute_initials(name);
+            context! {
+                id => id,
+                name => name,
+                first_name => first_name(name),
+                has_avatar => ap.is_some(),
+                color => color_from_initials(&initials),
+                initials => initials,
+                username => username,
+            }
+        };
     let members_ctx: Vec<minijinja::Value> = members.iter().map(member_ctx).collect();
 
     let tmpl = match state.templates.get_template("team_profile.html") {
@@ -282,8 +286,9 @@ pub(super) async fn team_profile_page(
     // "with everyone" names the people a guest can actually meet: its first
     // faces and how many there are, for every type in one query.
     let et_ids: Vec<&str> = event_types.iter().map(|row| row.5.as_str()).collect();
-    let roster_rows: Vec<(String, String, String, Option<String>, Option<String>, i64)> = sqlx::query_as(
-        "SELECT et_id, id, name, avatar_path, username, total FROM (
+    let roster_rows: Vec<(String, String, String, Option<String>, Option<String>, i64)> =
+        sqlx::query_as(
+            "SELECT et_id, id, name, avatar_path, username, total FROM (
              SELECT et.id AS et_id, u.id AS id, u.name AS name, u.avatar_path AS avatar_path,
                     u.username AS username,
                     ROW_NUMBER() OVER (PARTITION BY et.id
@@ -298,13 +303,13 @@ pub(super) async fn team_profile_page(
                AND COALESCE(etw.weight, 1) > 0)
          WHERE rn <= ?
          ORDER BY et_id, rn",
-    )
-    .bind(&team_id)
-    .bind(serde_json::to_string(&et_ids).unwrap_or_else(|_| "[]".to_string()))
-    .bind(TEAM_ROSTER_FACES)
-    .fetch_all(&state.pool)
-    .await
-    .unwrap_or_default();
+        )
+        .bind(&team_id)
+        .bind(serde_json::to_string(&et_ids).unwrap_or_else(|_| "[]".to_string()))
+        .bind(TEAM_ROSTER_FACES)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default();
     let mut et_ctx: Vec<(Option<String>, minijinja::Value)> = Vec::with_capacity(event_types.len());
     for row in &event_types {
         let faces: Vec<_> = roster_rows.iter().filter(|r| r.0 == row.5).collect();
@@ -978,7 +983,6 @@ pub(super) async fn about_page(
     .into_response()
 }
 
-#[allow(dead_code)] // Agendas.pt: trailing slashes are trimmed by `NormalizePath`.
 pub(super) async fn redirect_user_profile_trailing_slash(uri: axum::http::Uri) -> Redirect {
     // Keep the encoded path and query intact; only remove the route's final slash.
     // Building from the path also keeps the redirect local to this application.
@@ -994,7 +998,12 @@ pub(super) async fn user_profile(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(username): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
+    // Agendas.pt: a reserved first segment is a route of its own that did
+    // not match (e.g. `/.well-known/<unknown>`), never a user's page.
+    if RESERVED_TOP_LEVEL.contains(&username.as_str()) {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
     let visitor = crate::i18n::detect_from_headers(&headers);
     #[allow(clippy::type_complexity)]
     let user: Option<(
@@ -1033,6 +1042,7 @@ pub(super) async fn user_profile(
                 "error-user-not-found",
                 None,
             ))
+            .into_response()
         }
     };
     let lang = user_page_lang(host_language.as_deref(), &page_mode, visitor);
@@ -1054,7 +1064,7 @@ pub(super) async fn user_profile(
 
     let tmpl = match state.templates.get_template("profile.html") {
         Ok(t) => t,
-        Err(e) => return internal_error_html("template render", &e),
+        Err(e) => return internal_error_html("template render", &e).into_response(),
     };
 
     // Agendas.pt: the meetings and the bio in the page's language, when
@@ -1109,6 +1119,7 @@ pub(super) async fn user_profile(
         })
         .unwrap_or_else(|e| internal_error_body("template render", &e)),
     )
+    .into_response()
 }
 
 // --- Dynamic group link handlers ---
@@ -1634,6 +1645,11 @@ pub(super) async fn show_slots_for_user(
     Path((username, slug)): Path<(String, String)>,
     Query(query): Query<SlotsQuery>,
 ) -> Response {
+    // Agendas.pt: a reserved first segment is a route of its own that did
+    // not match (e.g. `/.well-known/<unknown>`), never a user's page.
+    if RESERVED_TOP_LEVEL.contains(&username.as_str()) {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
     let visitor = crate::i18n::detect_from_headers(&headers);
     let embed = query.embed_params();
     // Dynamic group pages (`alice+bob`) intentionally return before embed
@@ -1908,6 +1924,11 @@ pub(super) async fn show_book_form_for_user(
     Path((username, slug)): Path<(String, String)>,
     Query(query): Query<BookQuery>,
 ) -> Response {
+    // Agendas.pt: a reserved first segment is a route of its own that did
+    // not match (e.g. `/.well-known/<unknown>`), never a user's page.
+    if RESERVED_TOP_LEVEL.contains(&username.as_str()) {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
     let visitor = crate::i18n::detect_from_headers(&headers);
     let embed = query.embed_params();
     if username.contains('+') {

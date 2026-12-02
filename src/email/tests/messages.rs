@@ -1611,16 +1611,22 @@ fn host_approval_reminder_is_written_in_the_host_language() {
 #[test]
 fn host_pending_expired_is_written_in_the_host_language() {
     let details = CancellationDetails {
-        host_language: Some("pl".to_string()),
+        host_language: Some("pt".to_string()),
         ..cancellation_from(&sample_booking_details())
     };
     let mail = compose_host_pending_expired(&details);
-    assert_eq!(
-        mail.subject,
-        "Wygasła: 30min Intro, Jane Doe (piątek, 10 kwietnia 2026)"
+    assert!(
+        mail.subject
+            .starts_with("Expirado: 30min Intro com Jane Doe (sexta-feira, 10 de abril de 2026"),
+        "{}",
+        mail.subject
     );
-    assert!(mail.plain.starts_with("Prośba o rezerwację wygasła"));
-    assert!(mail.html.contains("<html lang=\"pl\">"));
+    assert!(
+        mail.plain.starts_with("Pedido de marcação expirado"),
+        "{}",
+        mail.plain
+    );
+    assert!(mail.html.contains("<html lang=\"pt-PT\">"));
     assert_no_english(&mail, &["Expired", "Nobody answered", "Guest:"]);
 
     let mail = compose_host_pending_expired(&CancellationDetails {
@@ -1941,8 +1947,8 @@ fn calendar_deleted_reason_follows_the_reader() {
 /// guest emails translated before #209 pick it up too.
 #[test]
 fn footer_is_translated() {
-    let html = render_html_email_in("nl", "Hoi,", "Body", "#000", &[], None, &[]);
-    assert!(html.contains("Verzonden door"));
+    let html = render_html_email_in("pt", "Olá,", "Body", "#000", &[], None, &[]);
+    assert!(html.contains("Enviado por"));
     assert!(!html.contains("Sent by"));
     let details = BookingDetails {
         guest_language: Some("it".to_string()),

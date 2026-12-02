@@ -546,9 +546,6 @@ mod tests {
         assert_eq!(format_month_year(d, "es"), "abril 2026");
     }
 
-
-
-
     #[test]
     fn month_year_german() {
         let d = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
@@ -1520,12 +1517,7 @@ mod tests {
     /// Variables a locale may read although English does not: the word
     /// Spanish picks for "and" before an i sound, and the month number the
     /// Polish date patterns select the genitive month name on.
-    const LOCALE_ONLY_VARIABLES: &[(&str, &str)] = &[
-        ("list-and", "e"),
-        ("common-format-date", "monthnum"),
-        ("common-format-long-date", "monthnum"),
-        ("common-format-day-date", "monthnum"),
-    ];
+    const LOCALE_ONLY_VARIABLES: &[(&str, &str)] = &[("list-and", "e")];
 
     /// A message gets the variables it reads: a renamed variable
     /// (`$minutes` to `$duration`) left behind in a caller would print

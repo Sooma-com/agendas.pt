@@ -16,7 +16,7 @@ async fn search_indexing_disabled_on_pages_redirects_and_errors() {
             200,
         ),
         (book_uri.as_str(), 200),
-        ("/test-meeting?month=2026-11", 200),
+        ("/testuser/test-meeting?month=2026-11", 200),
         ("/testuser/test-meeting?embed=1", 200),
         ("/auth/login", 200),
         ("/testuser/", 308),
@@ -419,10 +419,7 @@ fn embedded_booking_request_requires_both_flag_and_path() {
     assert!(!is_embedded_booking_request("/auth/login", Some("embed=1")));
     assert!(!is_embedded_booking_request("/dashboard", Some("embed=1")));
     // Booking surface with the flag — enabled.
-    assert!(is_embedded_booking_request(
-        "/alice/intro",
-        Some("embed=1")
-    ));
+    assert!(is_embedded_booking_request("/alice/intro", Some("embed=1")));
     // Booking surface without the flag — not embed mode.
     assert!(!is_embedded_booking_request("/alice/intro", None));
 }

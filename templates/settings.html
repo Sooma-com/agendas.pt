@@ -1,7 +1,13 @@
 {% extends "dashboard_base.html" %}
-{% block title %}{{ t("settings-page-title") }} — Agendas.pt{% endblock %}
+{% block title %}{{ t("settings-page-title") }}, Agendas.pt{% endblock %}
 {% block main_class %}has-cards{% endblock %}
 {% block dashboard_content %}
+{#- Agendas.pt: fallbacks when the content-language context is missing. -#}
+{% if bio_languages is not defined or not bio_languages %}
+{% set bio_languages = [{"code": "default", "label": "", "is_default": true}] %}
+{% set form_bios = {"default": form_bio | default("")} %}
+{% endif %}
+{% if language_options is not defined %}{% set language_options = [] %}{% endif %}
 {% import "partials/icons.html" as ic %}
 <header class="page-header">
   <div class="page-header-text">

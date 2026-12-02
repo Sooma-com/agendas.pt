@@ -13,10 +13,16 @@ async fn pages_declare_their_language_on_the_html_element() {
         .body(Body::empty())
         .unwrap();
     let body = body_string(app.clone().oneshot(french).await.unwrap()).await;
-    assert!(body.contains("<html lang=\"fr\">"), "{body}");
+    assert!(
+        body.contains("<html lang=\"fr\" translate=\"no\">"),
+        "{body}"
+    );
 
     let body = body_string(app.oneshot(get("/auth/login")).await.unwrap()).await;
-    assert!(body.contains("<html lang=\"en\">"), "{body}");
+    assert!(
+        body.contains("<html lang=\"en\" translate=\"no\">"),
+        "{body}"
+    );
 }
 
 // --- The stored booking language is the language the form was shown in ---
@@ -82,7 +88,9 @@ async fn user_page_booking_stores_the_language_the_form_was_shown_in() {
         )
         .await
         .unwrap();
-    assert!(body_string(form).await.contains("<html lang=\"fr\">"));
+    assert!(body_string(form)
+        .await
+        .contains("<html lang=\"fr\" translate=\"no\">"));
 
     let csrf = "csrf-page-lang-fr";
     let response = app
@@ -144,7 +152,7 @@ async fn browser_language_page_stores_the_browser_language() {
     let csrf = "csrf-page-lang-anon";
     app.clone()
         .oneshot(book_request(
-            "/test-meeting/book",
+            "/testuser/test-meeting/book",
             csrf,
             "",
             "en-US,en;q=0.9",
@@ -163,7 +171,7 @@ async fn browser_language_page_stores_the_browser_language() {
     let csrf = "csrf-page-lang-en";
     let response = app
         .oneshot(book_request(
-            "/test-meeting/book",
+            "/testuser/test-meeting/book",
             csrf,
             &format!("; __Host-calrs_session={}", session),
             "en-US,en;q=0.9",
@@ -220,7 +228,10 @@ async fn team_pages_follow_the_browser_not_a_logged_in_preference() {
             .body(Body::empty())
             .unwrap();
         let body = body_string(app.clone().oneshot(request).await.unwrap()).await;
-        assert!(body.contains("<html lang=\"en\">"), "{uri}: {body}");
+        assert!(
+            body.contains("<html lang=\"en\" translate=\"no\">"),
+            "{uri}: {body}"
+        );
     }
 
     let csrf = "csrf-team-visitor-de";
@@ -264,7 +275,10 @@ async fn host_mode_booking_error_page_uses_the_page_language() {
         .body(Body::from(body))
         .unwrap();
     let page = body_string(app.oneshot(request).await.unwrap()).await;
-    assert!(page.contains("<html lang=\"fr\">"), "{page}");
+    assert!(
+        page.contains("<html lang=\"fr\" translate=\"no\">"),
+        "{page}"
+    );
     assert!(page.contains("Détails de réservation invalides"), "{page}");
     assert!(
         page.contains("Veuillez saisir une adresse e-mail valide."),
@@ -301,7 +315,10 @@ async fn user_pages_follow_the_visitor_by_default() {
                 .unwrap(),
         )
         .await;
-        assert!(body.contains("<html lang=\"en\">"), "{uri}: {body}");
+        assert!(
+            body.contains("<html lang=\"en\" translate=\"no\">"),
+            "{uri}: {body}"
+        );
     }
 
     let csrf = "csrf-public-visitor";
@@ -343,7 +360,10 @@ async fn host_mode_without_a_saved_language_follows_the_visitor() {
             .unwrap(),
     )
     .await;
-    assert!(body.contains("<html lang=\"de\">"), "{body}");
+    assert!(
+        body.contains("<html lang=\"de\" translate=\"no\">"),
+        "{body}"
+    );
 
     let csrf = "csrf-public-host-none";
     app.oneshot(book_request(
@@ -384,8 +404,8 @@ async fn settings_save_the_public_page_language_and_reject_unknown_values() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    let page = body_string(response).await;
-    assert!(page.contains("<option value=\"host\" selected>"), "{page}");
+    // Agendas.pt: the settings page does not show this choice (public pages
+    // follow the visitor), but a posted value is still honoured.
     assert_eq!(stored_public_page_language(&pool).await, "host");
 
     let body = format!(
@@ -424,7 +444,10 @@ async fn approve_page_uses_the_host_language() {
                 .unwrap(),
         )
         .await;
-        assert!(page.contains("<html lang=\"fr\">"), "{uri}: {page}");
+        assert!(
+            page.contains("<html lang=\"fr\" translate=\"no\">"),
+            "{uri}: {page}"
+        );
     }
 }
 
@@ -461,7 +484,10 @@ async fn collective_approve_page_follows_the_browser() {
         .unwrap(),
     )
     .await;
-    assert!(page.contains("<html lang=\"de\">"), "{page}");
+    assert!(
+        page.contains("<html lang=\"de\" translate=\"no\">"),
+        "{page}"
+    );
 }
 
 /// The claim page is in the claiming watcher's saved language, like the
@@ -494,7 +520,10 @@ async fn claim_page_uses_the_watcher_language() {
         .unwrap(),
     )
     .await;
-    assert!(page.contains("<html lang=\"de\">"), "{page}");
+    assert!(
+        page.contains("<html lang=\"de\" translate=\"no\">"),
+        "{page}"
+    );
 }
 
 /// The legacy single-user pages honour the owner's public page language
@@ -507,8 +536,11 @@ async fn legacy_pages_honour_the_owner_page_language() {
     set_public_page_language(&pool, "host").await;
 
     for uri in [
-        "/test-meeting".to_string(),
-        format!("/test-meeting/book?date={}&time=10:00", far_future_monday()),
+        "/testuser/test-meeting".to_string(),
+        format!(
+            "/testuser/test-meeting/book?date={}&time=10:00",
+            far_future_monday()
+        ),
     ] {
         let page = body_string(
             app.clone()
@@ -517,13 +549,16 @@ async fn legacy_pages_honour_the_owner_page_language() {
                 .unwrap(),
         )
         .await;
-        assert!(page.contains("<html lang=\"fr\">"), "{uri}: {page}");
+        assert!(
+            page.contains("<html lang=\"fr\" translate=\"no\">"),
+            "{uri}: {page}"
+        );
     }
 
     let csrf = "csrf-legacy-host-mode";
     let response = app
         .oneshot(book_request(
-            "/test-meeting/book",
+            "/testuser/test-meeting/book",
             csrf,
             "",
             "en-US,en;q=0.9",
@@ -563,7 +598,10 @@ async fn formal_german_host_pages_and_emails_address_the_guest_as_sie() {
     )
     .await;
     // Still plain German to the browser.
-    assert!(body.contains("<html lang=\"de\">"), "{body}");
+    assert!(
+        body.contains("<html lang=\"de\" translate=\"no\">"),
+        "{body}"
+    );
     assert!(body.contains("Ihre Zeitzone"), "{body}");
     assert!(!body.contains("Deine Zeitzone"), "{body}");
 
@@ -667,7 +705,10 @@ async fn admin_setting_addresses_german_visitors_as_sie() {
     };
     let german = page("de-AT,de;q=0.9").await;
     assert!(german.contains("Ihre Zeitzone"), "{german}");
-    assert!(german.contains("<html lang=\"de\">"), "{german}");
+    assert!(
+        german.contains("<html lang=\"de\" translate=\"no\">"),
+        "{german}"
+    );
     let english = page("en-US,en;q=0.9").await;
     assert!(english.contains("Your timezone"), "{english}");
 

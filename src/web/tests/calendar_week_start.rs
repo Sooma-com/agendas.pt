@@ -294,7 +294,7 @@ async fn public_calendars_use_the_owner_preference_for_every_view_and_route() {
         .unwrap();
     for uri in [
         "/testuser/test-meeting?month=2026-11&tz=UTC".to_string(),
-        "/test-meeting?month=2026-11&tz=UTC".to_string(),
+        "/testuser/test-meeting?month=2026-11&tz=UTC".to_string(),
         "/testuser/test-meeting?month=2026-11&embed=1&deferred=1&tz=UTC".to_string(),
         "/team/horizon-team/team-sync?month=2026-11&deferred=1&tz=UTC".to_string(),
         "/testuser+viewer/test-meeting?month=2026-11&deferred=1&tz=UTC".to_string(),

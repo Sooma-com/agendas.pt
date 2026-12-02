@@ -134,10 +134,10 @@ fn slots_template_links_without_reschedule_context() {
         })
         .expect("slots.html should render");
 
-    // basePath must be /u/alice/intro, not something with { in it
+    // basePath must be /alice/intro (Agendas.pt: no /u/), not something with { in it
     assert!(
-        rendered.contains("&#x2f;u&#x2f;alice&#x2f;intro") || rendered.contains("/alice/intro"),
-        "basePath should be /u/alice/intro"
+        rendered.contains("&#x2f;alice&#x2f;intro") || rendered.contains("/alice/intro"),
+        "basePath should be /alice/intro"
     );
 
     // rescheduleBase must be empty, not a JSON object
@@ -555,7 +555,7 @@ async fn nonexistent_profile_returns_404_or_empty() {
 #[tokio::test]
 async fn legacy_slot_route_returns_200() {
     let (app, _, _, _) = setup_test_app().await;
-    let response = app.oneshot(get("/test-meeting")).await.unwrap();
+    let response = app.oneshot(get("/testuser/test-meeting")).await.unwrap();
     assert_eq!(response.status(), 200);
     let body = body_string(response).await;
     assert!(body.contains("Test Meeting"));
@@ -652,7 +652,7 @@ async fn legacy_book_form_returns_200() {
 
     let response = app
         .oneshot(get(&format!(
-            "/test-meeting/book?date={}&time=10:00",
+            "/testuser/test-meeting/book?date={}&time=10:00",
             date_str
         )))
         .await
