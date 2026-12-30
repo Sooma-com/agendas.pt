@@ -2,6 +2,148 @@
 
 use super::*;
 
+mod persistence;
+
+async fn save_test_google_source(
+    pool: &SqlitePool,
+    account_id: &str,
+    access: &str,
+    creation_blocked: Option<Response>,
+) -> Result<String, Box<Response>> {
+    let email = "calendar@example.org";
+    save_google_source(
+        pool,
+        account_id,
+        email,
+        &crate::oauth2_caldav::google_caldav_url_for_email(email),
+        GoogleTokens {
+            access_enc: access,
+            refresh_enc: &format!("{access}-refresh"),
+            expires_at: "2026-12-26T14:00:00+00:00",
+        },
+        creation_blocked,
+        "en",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn google_reconnect_updates_the_existing_source_even_when_creation_is_locked() {
+    let pool = setup_test_db().await;
+    let (_, account, _) = seed_test_data(&pool).await;
+    let locked = || Some(axum::http::StatusCode::FORBIDDEN.into_response());
+    let refused = save_test_google_source(&pool, &account, "first", locked())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status(), 403);
+    let id = save_test_google_source(&pool, &account, "first", None)
+        .await
+        .unwrap();
+    let initially_enabled: bool =
+        sqlx::query_scalar("SELECT sync_new_calendars FROM caldav_sources WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!initially_enabled);
+    let (own, _) = seed_two_calendars(&pool, &id).await;
+    sqlx::query("UPDATE calendars SET sync_enabled = 0 WHERE source_id = ?")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        oauth_calendar_destination(&pool, &id).await.unwrap(),
+        (format!("/dashboard/sources/{id}/calendars?setup=1"), false)
+    );
+    crate::commands::sync::save_calendar_selection(&pool, &id, &[(own, true)], Some(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        oauth_calendar_destination(&pool, &id).await.unwrap(),
+        (format!("/dashboard/sources/{id}/setup-write"), true)
+    );
+    sqlx::query("UPDATE caldav_sources SET write_calendar_href = '/cals/mine/' WHERE id = ?")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let updated = save_test_google_source(&pool, &account, "second", locked())
+        .await
+        .unwrap();
+    assert_eq!(updated, id);
+    assert_eq!(
+        oauth_calendar_destination(&pool, &id).await.unwrap(),
+        ("/dashboard/sources".into(), true)
+    );
+    let selection: Vec<(String, bool, bool)> = sqlx::query_as(
+        "SELECT c.href, c.sync_enabled, cs.sync_new_calendars FROM calendars c
+         JOIN caldav_sources cs ON cs.id = c.source_id WHERE cs.id = ? ORDER BY c.href",
+    )
+    .bind(&id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        selection,
+        [
+            ("/cals/colleague/".into(), false, true),
+            ("/cals/mine/".into(), true, true)
+        ]
+    );
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT access_token_enc, refresh_token_enc, token_expires_at FROM caldav_sources",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "second");
+    assert_eq!(rows[0].1, "second-refresh");
+    assert_eq!(rows[0].2, "2026-12-26T14:00:00+00:00");
+}
+
+#[tokio::test]
+async fn google_source_write_failure_or_zero_rows_never_returns_a_source_to_sync() {
+    for operation in ["INSERT", "UPDATE"] {
+        for refusal in ["RAISE(ABORT, 'private database detail')", "RAISE(IGNORE)"] {
+            // Keep each injected failure on its own connection and schema.
+            // No cached statement can outlive a dropped or replaced trigger.
+            let pool = setup_test_db_with(1).await;
+            let (_, account, _) = seed_test_data(&pool).await;
+            let expected = if operation == "UPDATE" {
+                save_test_google_source(&pool, &account, "original", None)
+                    .await
+                    .unwrap();
+                vec!["original"]
+            } else {
+                vec![]
+            };
+            sqlx::query(&format!(
+                "CREATE TRIGGER refuse_tokens BEFORE {operation} ON caldav_sources
+                 BEGIN SELECT {refusal}; END"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let response = save_test_google_source(&pool, &account, "new-secret", None)
+                .await
+                .unwrap_err();
+            assert_eq!(response.status(), 500);
+            let body = body_string(*response).await;
+            assert!(body.contains("Could not store credentials"));
+            assert!(!body.contains("new-secret"));
+            assert!(!body.contains("private database detail"));
+            let stored: Vec<String> =
+                sqlx::query_scalar("SELECT access_token_enc FROM caldav_sources")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(stored, expected, "{operation} with {refusal}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn sources_page_returns_200() {
     let (app, _, session, _) = setup_test_app().await;
@@ -20,6 +162,17 @@ async fn new_source_form_returns_200() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
+}
+
+/// Whether `body` has an element whose text is `text`, ignoring the
+/// whitespace templates leave around it (`<button ...>\n  Save\n</button>`).
+fn contains_element_text(body: &str, text: &str) -> bool {
+    body.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("> ", ">")
+        .replace(" <", "<")
+        .contains(&format!(">{text}<"))
 }
 
 /// Helper for the source-edit tests: insert a caldav source for the test user.
@@ -76,6 +229,99 @@ async fn edit_source_form_renders_prefilled() {
         body.contains("Leave blank to keep existing"),
         "password placeholder"
     );
+}
+
+async fn seed_ews_source(pool: &SqlitePool) -> String {
+    let id = seed_source(pool, "My Exchange", "old-pw").await;
+    sqlx::query("UPDATE caldav_sources SET provider_type='ews', url='https://mail.example.org/EWS/Exchange.asmx' WHERE id=?")
+        .bind(&id)
+        .execute(pool)
+        .await
+        .unwrap();
+    format!("/dashboard/sources/{id}/edit")
+}
+
+fn picker_revision(body: &str) -> &str {
+    body.split_once(r#"name="calendar_revision" value=""#)
+        .expect("calendar revision field")
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+}
+
+async fn get_picker_revision(app: &Router, session: &str, sid: &str) -> String {
+    let response = app
+        .clone()
+        .oneshot(get_authed(
+            &format!("/dashboard/sources/{sid}/calendars"),
+            session,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    picker_revision(&body_string(response).await).to_owned()
+}
+
+/// The edit page lists the source's calendars in a card below the
+/// connection, and saving that card comes back to the edit page.
+#[tokio::test]
+async fn the_edit_page_shows_the_calendars_card() {
+    let (app, pool, session, _) = setup_test_app().await;
+    let sid = seed_source(&pool, "Kerio", "pw").await;
+    let (mine, colleague) = seed_two_calendars(&pool, &sid).await;
+
+    let body = body_string(
+        app.clone()
+            .oneshot(get_authed(
+                &format!("/dashboard/sources/{sid}/edit"),
+                &session,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(body.contains(r#"id="calendars""#));
+    assert!(body.contains(&format!(r#"value="{mine}""#)));
+    assert!(body.contains(&format!(r#"value="{colleague}""#)));
+    assert!(body.contains(r#"<input type="hidden" name="return_to" value="edit">"#));
+
+    let csrf = "test-csrf-edit-card";
+    let revision = picker_revision(&body);
+    let response = app
+        .clone()
+        .oneshot(post_form(
+            &format!("/dashboard/sources/{sid}/calendars"),
+            &session,
+            csrf,
+            &format!("_csrf={csrf}&calendar_revision={revision}&sync={mine}&return_to=edit"),
+        ))
+        .await
+        .unwrap();
+    assert!(response.status().is_redirection());
+    let location = response.headers()["location"].to_str().unwrap();
+    assert_eq!(
+        location,
+        format!("/dashboard/sources/{sid}/edit?saved=1#calendars")
+    );
+    let colleague_synced: bool =
+        sqlx::query_scalar("SELECT sync_enabled FROM calendars WHERE id = ?")
+            .bind(&colleague)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!colleague_synced);
+
+    let body = body_string(
+        app.oneshot(get_authed(
+            &format!("/dashboard/sources/{sid}/edit?saved=1"),
+            &session,
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(body.contains("Newly checked calendars are fetched at the next sync"));
 }
 
 #[tokio::test]
@@ -554,12 +800,13 @@ async fn saving_the_calendar_selection_stops_syncing_the_unchecked_ones() {
     assert_eq!(busy_on_june_18(&pool, &user_id).await, 2);
 
     let csrf = "test-csrf-calendars";
+    let revision = get_picker_revision(&app, &session, &sid).await;
     let response = app
         .oneshot(post_form(
             &format!("/dashboard/sources/{sid}/calendars"),
             &session,
             csrf,
-            &format!("_csrf={csrf}&sync={mine}"),
+            &format!("_csrf={csrf}&calendar_revision={revision}&sync={mine}"),
         ))
         .await
         .unwrap();
@@ -628,12 +875,13 @@ async fn conflict_selection_of_only_unsynced_calendars_falls_back_to_all() {
         .unwrap();
 
     let csrf = "test-csrf-fallback";
+    let revision = get_picker_revision(&app, &session, &sid).await;
     let response = app
         .oneshot(post_form(
             &format!("/dashboard/sources/{sid}/calendars"),
             &session,
             csrf,
-            &format!("_csrf={csrf}&sync={mine}"),
+            &format!("_csrf={csrf}&calendar_revision={revision}&sync={mine}"),
         ))
         .await
         .unwrap();
@@ -659,12 +907,13 @@ async fn saving_with_nothing_checked_turns_every_calendar_off() {
     seed_two_calendars(&pool, &sid).await;
 
     let csrf = "test-csrf-none";
+    let revision = get_picker_revision(&app, &session, &sid).await;
     let response = app
         .oneshot(post_form(
             &format!("/dashboard/sources/{sid}/calendars"),
             &session,
             csrf,
-            &format!("_csrf={csrf}"),
+            &format!("_csrf={csrf}&calendar_revision={revision}"),
         ))
         .await
         .unwrap();
@@ -762,6 +1011,210 @@ async fn sources_dashboard_links_the_calendar_selection() {
     assert!(body.contains("Calendars synced: 1 of 2"));
 }
 
+/// The first visit after a source was added: nothing is synced yet, the
+/// page says so and offers "Save and sync".
+#[tokio::test]
+async fn the_setup_visit_of_the_calendar_picker() {
+    let (app, pool, session, _) = setup_test_app().await;
+    let sid = seed_source(&pool, "Kerio", "pw").await;
+    let (mine, colleague) = seed_two_calendars(&pool, &sid).await;
+    sqlx::query("UPDATE calendars SET sync_enabled = 0 WHERE source_id = ?")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let response = app
+        .oneshot(get_authed(
+            &format!("/dashboard/sources/{sid}/calendars?setup=1"),
+            &session,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = body_string(response).await;
+    assert!(body.contains("nothing is fetched until you save"));
+    assert!(body.contains("Save and sync"));
+    assert!(body.contains(r#"<input type="hidden" name="setup" value="1">"#));
+    assert!(body.contains(&format!("value=\"{mine}\" >")));
+    assert!(body.contains(&format!("value=\"{colleague}\" >")));
+}
+
+/// The same visit on the edit page, where a source added with a password
+/// lands: setup help, "Save and sync", and back to the edit page.
+#[tokio::test]
+async fn the_setup_visit_of_the_edit_page() {
+    let (app, pool, session, _) = setup_test_app().await;
+    let sid = seed_source(&pool, "Kerio", "pw").await;
+    seed_two_calendars(&pool, &sid).await;
+    sqlx::query("UPDATE calendars SET sync_enabled = 0 WHERE source_id = ?")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let body = body_string(
+        app.oneshot(get_authed(
+            &format!("/dashboard/sources/{sid}/edit?setup=1"),
+            &session,
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(body.contains("nothing is fetched until you save"));
+    assert!(contains_element_text(&body, "Save and sync"));
+    assert!(body.contains(r#"<input type="hidden" name="setup" value="1">"#));
+    assert!(body.contains(r#"<input type="hidden" name="return_to" value="edit">"#));
+}
+
+/// A source without a connection form (OAuth here) has its calendars
+/// picked on the calendars page: its edit link goes there, setup included.
+#[tokio::test]
+async fn the_edit_page_of_an_oauth_source_is_its_calendars_page() {
+    let (app, pool, session, _) = setup_test_app().await;
+    let sid = seed_source(&pool, "Google Calendar", "pw").await;
+    sqlx::query("UPDATE caldav_sources SET auth_type = 'oauth2' WHERE id = ?")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let response = app
+        .oneshot(get_authed(
+            &format!("/dashboard/sources/{sid}/edit?setup=1"),
+            &session,
+        ))
+        .await
+        .unwrap();
+    assert!(response.status().is_redirection());
+    assert_eq!(
+        response.headers()["location"],
+        format!("/dashboard/sources/{sid}/calendars?setup=1")
+    );
+}
+
+/// The setting for calendars found later is off until the owner checks
+/// it; saving the picker stores it, and the page shows it checked.
+#[tokio::test]
+async fn saving_the_picker_stores_the_setting_for_new_calendars() {
+    let (app, pool, session, _) = setup_test_app().await;
+    let sid = seed_source(&pool, "Kerio", "pw").await;
+    let (mine, _) = seed_two_calendars(&pool, &sid).await;
+
+    let body = body_string(
+        app.clone()
+            .oneshot(get_authed(
+                &format!("/dashboard/sources/{sid}/calendars?setup=1"),
+                &session,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        body.contains(r#"name="sync_new" value="on" >"#),
+        "off until the owner checks it"
+    );
+
+    let csrf = "test-csrf-sync-new";
+    let revision = picker_revision(&body);
+    let response = app
+        .clone()
+        .oneshot(post_form(
+            &format!("/dashboard/sources/{sid}/calendars"),
+            &session,
+            csrf,
+            &format!("_csrf={csrf}&calendar_revision={revision}&sync={mine}&sync_new=on"),
+        ))
+        .await
+        .unwrap();
+    assert!(response.status().is_redirection());
+    let sync_new: bool =
+        sqlx::query_scalar("SELECT sync_new_calendars FROM caldav_sources WHERE id = ?")
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(sync_new);
+
+    let body = body_string(
+        app.oneshot(get_authed(
+            &format!("/dashboard/sources/{sid}/calendars"),
+            &session,
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(body.contains(r#"name="sync_new" value="on" checked"#));
+    assert!(contains_element_text(&body, "Save"));
+}
+
+/// A source with no calendar yet still renders the form, with its message.
+#[tokio::test]
+async fn the_picker_of_a_source_without_calendars() {
+    let (app, pool, session, _) = setup_test_app().await;
+    let sid = seed_source(&pool, "Kerio", "pw").await;
+
+    let body = body_string(
+        app.oneshot(get_authed(
+            &format!("/dashboard/sources/{sid}/calendars"),
+            &session,
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(body.contains("No calendars found for this source yet"));
+    assert!(contains_element_text(&body, "Save"));
+}
+
+/// A managed source syncs the calendars it finds later anyway: no setting.
+#[tokio::test]
+async fn the_picker_of_a_managed_source_has_no_setting_for_new_calendars() {
+    let (app, pool, session, _) = setup_test_app().await;
+    let sid = seed_source(&pool, "Exchange", "pw").await;
+    seed_two_calendars(&pool, &sid).await;
+    sqlx::query("UPDATE caldav_sources SET managed = 1 WHERE id = ?")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let body = body_string(
+        app.oneshot(get_authed(
+            &format!("/dashboard/sources/{sid}/calendars"),
+            &session,
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(!body.contains(r#"name="sync_new""#));
+}
+
+/// A source whose calendars are all off (a picker left without saving)
+/// says it blocks nothing.
+#[tokio::test]
+async fn sources_dashboard_warns_when_no_calendar_is_synced() {
+    let (app, pool, session, _) = setup_test_app().await;
+    let sid = seed_source(&pool, "Kerio", "pw").await;
+    seed_two_calendars(&pool, &sid).await;
+    sqlx::query("UPDATE calendars SET sync_enabled = 0 WHERE source_id = ?")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let body = body_string(
+        app.oneshot(get_authed("/dashboard/sources", &session))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(body.contains("No calendar of this source is synced"));
+}
+
 /// #388: the Sync button waits a little for a sync of the same source
 /// already running, then says so instead of hanging behind it.
 #[tokio::test]
@@ -801,4 +1254,59 @@ async fn sync_button_does_not_hang_behind_a_running_sync() {
             .await
             .unwrap();
     assert_eq!(error, None, "no second sync ran");
+}
+
+/// Exercise the whole dashboard setup against a DAV server that records
+/// each request, including the first sync after saving the picker.
+#[tokio::test]
+async fn password_source_setup_fetches_only_the_calendar_picked_by_the_owner() {
+    let _lock = crate::test_support::ENV_LOCK.lock().await;
+    let _env = crate::test_support::EnvGuard::new();
+    std::env::set_var("CALRS_ALLOW_PRIVATE_HOSTS", "127.0.0.1");
+    let (app, pool, session, _) = setup_test_app().await;
+    let (url, requests) = crate::commands::sync::spawn_two_calendar_dav().await;
+    std::env::set_var("CALRS_TEST_SOOMA_CALDAV_URL", &url);
+    let response = app
+        .clone()
+        .oneshot(post_form(
+            "/dashboard/sources/new",
+            &session,
+            "test",
+            &format!("_csrf=test&name=Work&url={url}&username=alice&password=pw&no_test=on"),
+        ))
+        .await
+        .unwrap();
+    let (source, mine): (String, String) = sqlx::query_as(
+        "SELECT source_id, id FROM calendars WHERE href = '/cals/mine/' AND sync_enabled = 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        response.headers()["location"],
+        format!("/dashboard/sources/{source}/edit?setup=1#calendars")
+    );
+    assert!(requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.starts_with("PROPFIND ")));
+
+    let revision = get_picker_revision(&app, &session, &source).await;
+    let response = app
+        .oneshot(post_form(
+            &format!("/dashboard/sources/{source}/calendars"),
+            &session,
+            "test",
+            &format!("_csrf=test&calendar_revision={revision}&setup=1&return_to=edit&sync={mine}"),
+        ))
+        .await
+        .unwrap();
+    assert!(response.headers()["location"]
+        .to_str()
+        .unwrap()
+        .starts_with(&format!("/dashboard/sources/{source}/setup-write?")));
+    let requests = requests.lock().unwrap();
+    assert!(requests.iter().any(|r| r.starts_with("REPORT /cals/mine")));
+    assert!(!requests.iter().any(|r| r.contains("/cals/colleague")));
 }
