@@ -561,9 +561,13 @@ pub(super) async fn show_group_slots(
     );
 
     // Build team busy source: fetch busy times per member
-    let now_host = Utc::now().with_timezone(&host_tz).naive_local();
-    let end_date = now_host.date() + Duration::days((start_offset + days_ahead) as i64);
-    let window_end = end_date.and_hms_opt(23, 59, 59).unwrap_or(now_host);
+    let (window_start, window_end) = slot_busy_window(
+        Utc::now().with_timezone(&host_tz).date_naive(),
+        start_offset,
+        days_ahead,
+        buf_before,
+        buf_after,
+    );
 
     // Sync all team members' calendars if stale. sync_if_stale holds a
     // per-source mutex and re-checks staleness inside the lock, so even with
@@ -582,7 +586,7 @@ pub(super) async fn show_group_slots(
         &et_id,
         &team_id,
         scheduling_mode == "collective",
-        now_host,
+        window_start,
         window_end,
         host_tz,
     )
@@ -1274,16 +1278,20 @@ async fn show_dynamic_group_slots(
         }
         while sync_tasks.join_next().await.is_some() {}
 
-        let now_host = Utc::now().with_timezone(&host_tz).naive_local();
-        let end_date = now_host.date() + Duration::days((start_offset + days_ahead) as i64);
-        let window_end = end_date.and_hms_opt(23, 59, 59).unwrap_or(now_host);
+        let (window_start, window_end) = slot_busy_window(
+            Utc::now().with_timezone(&host_tz).date_naive(),
+            start_offset,
+            days_ahead,
+            buf_before,
+            buf_after,
+        );
 
         let user_ids: Vec<String> = dg_users.iter().map(|(uid, ..)| uid.clone()).collect();
         let busy = dynamic_group_busy_source(
             &state.pool,
             &et_id,
             &user_ids,
-            now_host,
+            window_start,
             window_end,
             host_tz,
         )
@@ -1813,14 +1821,18 @@ pub(super) async fn show_slots_for_user(
         week_start,
     );
 
-    let now_host = Utc::now().with_timezone(&host_tz).naive_local();
-    let end_date = now_host.date() + Duration::days((start_offset + days_ahead) as i64);
-    let window_end = end_date.and_hms_opt(23, 59, 59).unwrap_or(now_host);
+    let (window_start, window_end) = slot_busy_window(
+        Utc::now().with_timezone(&host_tz).date_naive(),
+        start_offset,
+        days_ahead,
+        buf_before,
+        buf_after,
+    );
     let busy = BusySource::Individual(
         fetch_busy_times_for_user(
             &state.pool,
             &host_user_id,
-            now_host,
+            window_start,
             window_end,
             host_tz,
             Some(&et_id),
@@ -2437,14 +2449,18 @@ pub(super) async fn show_slots(
         week_start,
     );
 
-    let now_host = Utc::now().with_timezone(&host_tz).naive_local();
-    let end_date = now_host.date() + Duration::days((start_offset + days_ahead) as i64);
-    let window_end = end_date.and_hms_opt(23, 59, 59).unwrap_or(now_host);
+    let (window_start, window_end) = slot_busy_window(
+        Utc::now().with_timezone(&host_tz).date_naive(),
+        start_offset,
+        days_ahead,
+        buf_before,
+        buf_after,
+    );
     let busy = BusySource::Individual(
         fetch_busy_times_for_user(
             &state.pool,
             &host_user_id,
-            now_host,
+            window_start,
             window_end,
             host_tz,
             Some(&et_id),

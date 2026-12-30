@@ -6,6 +6,7 @@ mod api_tokens;
 mod availability;
 mod booking;
 mod booking_actions;
+mod booking_commit;
 mod booking_notes;
 mod branding;
 mod calendar_push;
@@ -17,6 +18,8 @@ mod directory;
 mod event_types;
 mod ews_admin;
 mod format;
+pub(crate) mod host_alerts;
+mod host_settings;
 mod hosts;
 mod invites;
 mod landing;
@@ -39,8 +42,8 @@ mod write_targets;
 pub(crate) mod writeback;
 
 use crate::booking_window::{
-    day_end_in, day_start_in, horizon_last_date, parse_optional_date, today_in, BookingWindow,
-    MAX_DAYS_AHEAD,
+    day_end_in, day_start_in, horizon_last_date, parse_optional_date, slot_busy_window, today_in,
+    BookingWindow, MAX_DAYS_AHEAD,
 };
 use crate::utils::{convert_event_to_tz, parse_ical_datetime};
 use axum::extract::{DefaultBodyLimit, Form, Multipart, Path, Query, State};
@@ -71,6 +74,7 @@ pub(crate) use availability::expand_recurring_into_busy;
 use availability::*;
 use booking::*;
 use booking_actions::*;
+use booking_commit::{finish_on_disconnect, BookingCommit};
 pub(crate) use booking_notes::host_notes_for_reader;
 use booking_notes::*;
 use branding::*;
@@ -1134,6 +1138,10 @@ pub async fn create_router(
             "/dashboard/settings",
             get(settings_page).post(settings_save),
         )
+        .route("/dashboard/settings/notifications", post(host_settings::save))
+        .route("/dashboard/settings/notifications/send", post(host_settings::send_code))
+        .route("/dashboard/settings/notifications/verify", post(host_settings::verify_code))
+        .route("/dashboard/settings/notifications/remove", post(host_settings::remove_phone))
         .route("/dashboard/settings/timezone", post(update_timezone))
         // Room for the multipart framing around a 2 MB avatar, as for the
         // logo below: Axum's default limit covers the whole body.
@@ -1368,7 +1376,7 @@ pub async fn create_router(
         .route("/team/{team_slug}/{slug}", get(show_group_slots))
         .route(
             "/team/{team_slug}/{slug}/book",
-            get(show_group_book_form).post(handle_group_booking),
+            get(show_group_book_form).post(handle_group_booking).route_layer(axum::middleware::from_fn(finish_on_disconnect)),
         )
         // Legacy /g/ redirects
         .route("/g/{team_slug}", get(redirect_g_to_team))
@@ -1400,11 +1408,15 @@ pub async fn create_router(
         .route("/booking/ics/{token}", get(booking_ics))
         .route(
             "/booking/reschedule/{token}",
-            get(guest_reschedule_slots).post(guest_reschedule_booking),
+            get(guest_reschedule_slots).post(guest_reschedule_booking).route_layer(axum::middleware::from_fn(finish_on_disconnect)),
         )
         .route(
             "/dashboard/bookings/{id}/reschedule",
             get(host_reschedule_slots).post(host_reschedule_booking),
+        )
+        .route(
+            "/dashboard/bookings/{id}/move",
+            get(host_move_slots).post(host_move_booking).route_layer(axum::middleware::from_fn(finish_on_disconnect)),
         )
         .route(
             "/dashboard/bookings/{id}/reschedule/resend",
@@ -1422,7 +1434,7 @@ pub async fn create_router(
         .route("/{username}/{slug}", get(show_slots_for_user))
         .route(
             "/{username}/{slug}/book",
-            get(show_book_form_for_user).post(handle_booking_for_user),
+            get(show_book_form_for_user).post(handle_booking_for_user).route_layer(axum::middleware::from_fn(finish_on_disconnect)),
         )
         // OAuth callback query strings contain authorization codes/state.
         // Record only paths, never the default full request URI.

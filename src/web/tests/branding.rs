@@ -576,6 +576,7 @@ async fn favicon_defaults_to_the_sooma_icon() {
         let response = app.clone().oneshot(get(uri)).await.unwrap();
         assert_eq!(response.status().as_u16(), 200, "{uri}");
         assert_eq!(response.headers()["content-type"], "image/x-icon", "{uri}");
+        assert_eq!(response.headers()["cache-control"], "no-cache", "{uri}");
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..4], &[0, 0, 1, 0], "{uri}: an ICO file");
     }
@@ -613,7 +614,7 @@ async fn pages_link_the_favicon_route() {
     // Agendas.pt: the favicon set (the .ico route serves an uploaded
     // favicon too).
     assert!(
-        html.contains(r#"<link rel="icon" href="/favicon.ico" sizes="any">"#),
+        html.contains(r#"<link rel="icon" href="/favicon.ico?v=default" sizes="any">"#),
         "{html}"
     );
     assert!(html.contains(r#"<link rel="manifest" href="/site.webmanifest">"#));
@@ -1408,6 +1409,7 @@ async fn favicon_uploads_say_why_they_are_refused() {
     )
     .await;
     assert!(page.contains(">The favicon was not saved."));
+    assert!(!page.contains("Favicon saved."));
 
     let png = png_of(FAVICON_MAX_BYTES);
     let response = app
@@ -1420,8 +1422,72 @@ async fn favicon_uploads_say_why_they_are_refused() {
         ))
         .await
         .unwrap();
-    assert_eq!(location(&response), "/dashboard/admin");
+    assert_eq!(
+        location(&response),
+        "/dashboard/admin?favicon_saved=1#favicon"
+    );
     assert_eq!(std::fs::read(data_dir.join(FAVICON_FILE)).unwrap(), png);
+}
+
+/// #482: the preview and the tab must change together after a replacement,
+/// even if the browser still has the old image cached.
+#[tokio::test]
+async fn favicon_upload_refreshes_the_preview_and_tab() {
+    let (app, _data_dir, session) = admin_with_data_dir().await;
+    let mut previous = "/favicon?v=default".to_string();
+    for png in [png_of(32), png_of(48)] {
+        let response = app
+            .clone()
+            .oneshot(upload(
+                "/dashboard/admin/favicon",
+                &session,
+                "favicon",
+                "image/png",
+                &png,
+            ))
+            .await
+            .unwrap();
+        let uri = location(&response).strip_suffix("#favicon").unwrap();
+        let page = body_string(
+            app.clone()
+                .oneshot(get_authed(uri, &session))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(page.contains("Favicon saved."));
+        let (_, link) = page.split_once(r#"<link rel="icon" href=""#).unwrap();
+        let (url, _) = link.split_once('"').unwrap();
+        // Agendas.pt: pages link the .ico route; the admin preview keeps /favicon.
+        assert!(url.starts_with("/favicon.ico?v=favicon-"));
+        assert_ne!(url, previous);
+        let preview = url.replacen("/favicon.ico", "/favicon", 1);
+        assert!(page.contains(&format!(r#"<img src="{preview}""#)));
+        assert_eq!(logo_body(&app, url).await, Some(png));
+        let login = body_string(app.clone().oneshot(get("/auth/login")).await.unwrap()).await;
+        assert!(login.contains(&format!(r#"<link rel="icon" href="{url}" sizes="any">"#)));
+        previous = url.to_string();
+    }
+
+    let removed = app
+        .clone()
+        .oneshot(post_form(
+            "/dashboard/admin/favicon/delete",
+            &session,
+            "tok",
+            "_csrf=tok",
+        ))
+        .await
+        .unwrap();
+    let page = body_string(
+        app.oneshot(get_authed(location(&removed), &session))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(!page.contains("Favicon saved."));
+    assert!(page.contains(r#"<img src="/favicon?v=default""#));
+    assert!(page.contains(r#"<link rel="icon" href="/favicon.ico?v=default" sizes="any">"#));
 }
 
 /// The page reads back fixed reasons only, so a crafted link shows nothing.

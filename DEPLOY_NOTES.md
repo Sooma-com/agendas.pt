@@ -139,3 +139,49 @@ systemctl start calrs
 
 Perdem-se as marcações e alterações feitas depois do backup. Reaplicar à mão o que for
 preciso a partir dos e-mails de confirmação.
+
+---
+
+# Deploy da 2.1.0 (upstream 2.0.1 a 2.1.0)
+
+Vale tanto para quem já está na 2.0.0 do fork como para um deploy direto a partir da 1.15:
+nesse caso, seguir primeiro as secções acima e acrescentar o que está aqui.
+
+## Backup e instalação
+
+Iguais às secções 2 e 3 (binário e templates do mesmo commit). Rollback = restaurar o
+backup e o binário anterior juntos: as migrations novas não se desfazem.
+
+## Migrations novas (7, automáticas)
+
+`20261227154018_expire_pending_at_start` a `20261227200036_host_sms_claims`. Uma altera
+dados: os pedidos `pending` cuja reunião já começou passam a `declined` com
+`pending_expired_at` preenchido, **sem e-mail, SMS nem webhook**, e os pedidos sem prazo
+passam a expirar no início da reunião. Ver antes quantos há:
+
+```
+sqlite-ro /var/lib/calrs/calrs.db "SELECT COUNT(*) FROM bookings WHERE status = 'pending' AND datetime(start_at) <= datetime('now')"
+```
+
+## Mudanças de comportamento
+
+- **Lembretes aos anfitriões**: depois do arranque, o worker pode enviar e-mail aos
+  anfitriões sobre pedidos ainda abertos (até dois lembretes por pedido, mesmo sem prazo).
+- **Agendas novas desligadas**: ao adicionar uma fonte, o utilizador escolhe que agendas
+  sincronizar antes de qualquer evento ser lido. As fontes e agendas existentes ficam como
+  estão.
+- **Alertas ao anfitrião** (Perfil e definições → Notificações de marcações): e-mail e SMS
+  à escolha para pedidos, confirmações automáticas, lembretes, cancelamentos e
+  reagendamentos. O SMS do anfitrião começa desligado, exige verificar o número e
+  conta para o limite diário de SMS da instância.
+- **Reagendar pelo anfitrião**: em Marcações, o anfitrião pode mudar a hora diretamente.
+- **Estado "Expirada — Sem resposta"** no histórico e nas estatísticas (a API continua a
+  devolver `declined`).
+- **MCP**: seis ferramentas só de leitura (fila de aprovações, marcações, identidade,
+  horários livres), com consentimento OAuth explícito.
+
+## Verificação depois do deploy
+
+Além da secção 7: adicionar uma fonte de teste e confirmar que abre o seletor de agendas;
+abrir Perfil e definições → Notificações de marcações; ver no painel o tempo restante de um
+pedido pendente.

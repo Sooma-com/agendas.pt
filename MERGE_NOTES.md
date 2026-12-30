@@ -298,3 +298,54 @@ Manual (Chromium, instância local com o binário novo):
 - Logótipo: numa instância sem `logo.png` a barra lateral mostra uma imagem partida (a
   produção tem o logótipo carregado).
 
+
+---
+
+# Merge do upstream cal.rs v2.1.0 — notas
+
+Branch `merge-upstream-2.1.0`, a partir de `origin/main` (`334b8484`). Upstream: tag `v2.1.0`
+(`48801e95`). Merge-base: `eac29735` (v2.0.0). 65 commits novos no upstream (2.0.1 a 2.1.0).
+
+## Conflitos e decisões
+
+- **Rotas na raiz (F1)**: as rotas de marcação ganham o `finish_on_disconnect` do upstream
+  (#480) sem voltar a `/u/` nem às rotas legadas `/{slug}`. Links novos do upstream com
+  `/u/` (página de confirmação, definições, link de nova marcação dos pedidos expirados)
+  passam para a raiz.
+- **Pedidos de equipas privadas**: fica a regra nova do upstream (o e-mail de expiração não
+  leva link com o token de convite).
+- **Título no idioma da marcação**: as consultas alteradas pelo upstream no cancelamento
+  pelo convidado e nos pedidos pendentes mantêm a tradução do título.
+- **Favicon (D6)**: ícone Sooma por omissão; o `/favicon.ico` dos templates leva agora o
+  `?v=` do upstream (#482), para o separador mudar logo depois de um upload.
+- **Fonte de calendário (F16)**: o formulário continua só Sooma. Como as agendas novas
+  passam a começar desligadas (#448), o formulário de edição ganhou o seletor de agendas
+  do upstream (`partials/source_calendar_picker.html`), para onde o utilizador é levado
+  depois de adicionar uma fonte. A edição continua a usar o URL guardado.
+- **Fila de aprovações MCP**: `dashboard::PENDING_SCOPE` é só a do dono do tipo de evento,
+  como no upstream. O `pending_scope!` do fork (visível a membros atribuídos e
+  administradores da equipa) tem cinco parâmetros e deixava a fila MCP vazia.
+- **Idiomas (D3)**: o árabe (`ar`, novo no upstream) não foi adicionado, como `ru`, `pl` e
+  `et`. O suporte RTL do upstream fica no código e nos templates, sem efeito sem um idioma
+  RTL. As chaves novas (49) e alteradas (7) do `pt` vinham em pt-BR e foram traduzidas para
+  pt-PT; nas outras línguas, "calrs" passou a "Agendas.pt" nas chaves novas (SMS ao
+  anfitrião, seletor de agendas, código de verificação).
+- **README**: fica o do fork.
+
+## Testes adaptados
+
+- Removidos `edit_ews_source_keeps_the_backend_and_preset_on_errors` e
+  `edit_ews_source_checks_the_stored_protocol_before_saving`: testam o seletor de backend e
+  de preset, que o formulário Sooma não tem.
+- `password_source_setup_fetches_only_the_calendar_picked_by_the_owner` aponta a fonte
+  nova para o servidor DAV local com `CALRS_TEST_SOOMA_CALDAV_URL` (só em `cfg(test)`).
+- `translate="no"` no `<html>`, o favicon em `/favicon.ico`, as rotas `/testuser/...` e o
+  botão de tema sem cursor deslizante (fork) nas asserções dos testes novos do upstream.
+
+## Verificação
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (2619
+  passaram, 0 falharam, 2 ignorados), `scripts/check-migrations.sh origin/main` e
+  `python3 scripts/check-pt-pt.py` (2147 chaves, completo e pt-PT).
+- Como no merge da 2.0, os testes de EWS e fontes que resolvem `example.com`,
+  `www.example.com` e `mail.example.com` precisam desses nomes no `/etc/hosts` do sandbox.

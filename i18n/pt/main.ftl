@@ -132,6 +132,13 @@ sms-cancelled = Agendamento cancelado: { $event }, { $date } às { $time } ({ $t
 sms-rescheduled = Agendamento remarcado: { $event } agora é { $date } às { $time } ({ $tz }).
 sms-reminder = Lembrete: { $event } começa a { $date } às { $time } ({ $tz }).
 
+# Host SMS alerts. The dashboard link is appended when available.
+sms-host-request = Novo pedido de marcação. Reveja-o no Agendas.pt.
+sms-host-confirmed = Nova marcação confirmada no Agendas.pt.
+sms-host-reminder = Um pedido de marcação continua à espera da sua decisão.
+sms-host-cancelled = Uma marcação foi cancelada no Agendas.pt.
+sms-host-rescheduled = Uma marcação mudou. Veja os detalhes no Agendas.pt.
+
 # Shared labels used across the cancel / decline / approve / reschedule / claim flows
 
 common-detail-guest = Convidado:
@@ -504,6 +511,10 @@ overview-week-short = S{ $week }
 overview-time-range = das { $from } às { $to }
 overview-until = até às { $time }
 overview-expires = Expira { $when }
+overview-received = Recebido { $when }
+overview-until-start = Até ao início da reunião
+overview-decision-time = Tempo para decidir
+overview-urgent = Urgente
 overview-guest-and-more = { $name } e mais { $count }
 overview-greeting-night = Olá, { $name }
 overview-greeting-morning = Bom dia, { $name }
@@ -606,7 +617,7 @@ bookings-empty = Ainda não há agendamentos futuros.<br>Partilhe seus { $link }
 bookings-empty-link-label = links de tipos de evento
 bookings-search-placeholder = Pesquisar convidados, e-mails ou reuniões
 bookings-recent = Últimos 30 dias
-bookings-cancelled = Canceladas e recusadas
+bookings-cancelled = Canceladas, recusadas e expiradas
 
 # Host notes on a booking (templates/booking_notes.html, bookings page, overview, host emails)
 
@@ -674,6 +685,7 @@ sources-heading = Fontes de agenda
 sources-add = Adicionar
 sources-last-sync = Última sincronização:
 sources-sync-failing = A sincronização falha desde { $since } UTC: { $error }
+sources-sync-check-password = O servidor de agenda recusou as suas credenciais. Escolha { $edit }, confirme o nome de utilizador e guarde a palavra-passe atual.
 sources-sync = Sincronizar
 sources-full-resync = Ressincronização completa
 sources-full-resync-title = Limpar a cache e transferir novamente todos os eventos do servidor
@@ -695,6 +707,10 @@ sources-subtitle = As agendas que o Agendas.pt lê para saber quando está ocupa
 sources-never-synced = Nunca sincronizada
 sources-calendars = Agendas
 sources-calendars-synced = Agendas sincronizadas: { $synced } de { $total }
+sources-no-calendar-synced = Nenhuma agenda desta fonte está sincronizada, por isso não bloqueia a sua disponibilidade. Use Agendas para escolher as que quer sincronizar.
+source-calendars-setup-help = A ligação a { $name } funciona. Escolha as agendas que o Agendas.pt sincroniza: nada é transferido antes de guardar, e as agendas não assinaladas nunca bloqueiam a sua disponibilidade.
+source-calendars-setup-save = Guardar e sincronizar
+source-calendars-sync-new = Sincronizar também as agendas que apareçam mais tarde nesta fonte
 source-calendars-page-title = Agendas a sincronizar
 source-calendars-heading = Agendas a sincronizar
 source-calendars-back = Voltar às fontes de agenda
@@ -751,6 +767,38 @@ editor-code = Código embutido
 editor-link = Inserir link (Ctrl+K)
 editor-toggle-preview = Mostrar ou ocultar a pré-visualização
 editor-preview = Pré-visualização
+
+# Host notification settings and phone verification
+host-settings-heading = Notificações de marcações
+host-settings-help = Escolha como quer ser avisado das suas marcações. Estas definições só afetam as suas notificações.
+host-settings-event = Atividade das marcações
+host-settings-email = E-mail
+host-settings-sms = SMS
+host-settings-request = Pedido de aprovação
+host-settings-confirmed = Marcação confirmada automaticamente
+host-settings-reminder = Lembretes de pedidos pendentes
+host-settings-cancelled = Marcação cancelada
+host-settings-rescheduled = Marcação reagendada
+host-settings-quiet = Os lembretes por SMS não são enviados entre as 21:00 e as 08:00 no fuso horário do seu perfil. Os outros alertas por SMS podem chegar a qualquer hora.
+host-settings-unavailable = Os SMS não estão disponíveis para a sua conta.
+host-settings-phone = Número de telemóvel
+host-settings-send = Enviar código de verificação
+host-settings-code = Código de seis dígitos
+host-settings-verify = Verificar número
+host-settings-verified-number = Número verificado terminado em { $digits }
+host-settings-remove = Remover o número e desativar os SMS
+host-settings-reset = Cancelar a verificação
+host-settings-save = Guardar as definições de notificações
+host-settings-saved = Definições de notificações guardadas.
+host-settings-sent = Código enviado. Expira dentro de 10 minutos.
+host-settings-verified = Número verificado. Escolha os alertas por SMS e guarde.
+host-settings-removed = Número removido. Os alertas por SMS estão desativados.
+host-settings-invalid = Introduza um número de telemóvel válido, com o indicativo do país.
+host-settings-expired = O código está errado ou expirou. Confirme o código ou peça um novo.
+host-settings-limited = Espere pelo menos um minuto entre códigos. Pode pedir até cinco por hora.
+host-settings-stale = O seu número de telemóvel mudou. Confirme as definições e tente de novo.
+host-settings-failed = Não foi possível enviar o código. Tente mais tarde.
+host-settings-text = O seu código Agendas.pt é { $code }. Válido 10 minutos. Não o partilhe.
 
 # Profile and settings (templates/settings.html)
 
@@ -1037,6 +1085,7 @@ source-form-help-baikal = <strong>Baikal</strong>: use o endpoint DAV do seu ser
 source-form-help-exchange = <strong>Microsoft Exchange (EWS)</strong>. Use o endpoint SOAP:<br> <code>https://mail.example.com/EWS/Exchange.asmx</code><br> O utilizador é o endereço da caixa de correio; a palavra-passe precisa aceitar HTTP Basic sobre TLS (ative numa caixa de serviço se o seu tenant desativou o Basic).<br> Escolha também <strong>Microsoft Exchange (EWS)</strong> no menu Backend acima.
 source-form-help-google = <strong>Google Calendar</strong>: ligação via OAuth2. Não é preciso palavra-passe.<br>
 source-form-help-other = Indique o <strong>URL de raiz DAV</strong> do seu servidor CalDAV, não o de uma agenda específica nem um link público.<br> O Agendas.pt descobrirá as suas agendas automaticamente via PROPFIND (RFC 4791).
+source-form-help-kerio = <strong>Kerio Connect</strong>: use o endpoint CalDAV do seu servidor Kerio Connect.<br> Normalmente: <code>https://mail.example.com/caldav/</code><br> O Kerio lista todas as agendas que subscreve. Depois de adicionar a fonte, escolha as que quer sincronizar no botão <em>Agendas</em>.
 
 # Markdown editor toolbar, short labels (templates/team_form.html, templates/team_settings.html)
 
@@ -1111,6 +1160,7 @@ etf-slug = Identificador
 etf-slug-placeholder = gerado a partir do título
 etf-description-placeholder = Uma conversa rápida de apresentação para falar sobre...
 etf-description-help = Aparece na página de agendamento. Aceita **negrito**, *itálico* e [links](url).
+etf-include-description-in-calendar = Incluir a descrição do tipo de evento nos convites de agenda
 etf-location = Local
 etf-location-link = Videochamada (URL fixa)
 etf-location-jitsi = Jitsi (sala gerada automaticamente)
@@ -1278,6 +1328,7 @@ admin-favicon = Favicon
 admin-favicon-help = Aparece nos separadores do navegador e nos marcadores. Recomendado: um PNG quadrado com pelo menos 32×32 píxeis, no máximo 512 KB. Sem favicon, aparece o ícone do Agendas.pt.
 admin-favicon-refused = O favicon não foi guardado. Carregue uma imagem PNG, JPEG, GIF ou WebP com 512 KB no máximo.
 admin-upload-save-failed = Não foi possível escrever o ficheiro no diretório de dados do servidor. O registo do servidor tem os detalhes.
+admin-favicon-saved = Favicon guardado.
 
 # User and team avatar uploads (#307)
 avatar-upload-refused = A imagem não foi guardada. Carregue uma imagem PNG, JPEG, GIF ou WebP com 2 MB no máximo.
@@ -1439,7 +1490,7 @@ admin-send-test-email-btn = Enviar o e-mail de teste
 admin-smtp-clear-confirm = Eliminar a definição de SMTP guardada no base de dados?
 admin-clear-db-config = Limpar a definição do base de dados
 admin-sms = Definições de SMS
-admin-sms-help = Opcional. Os SMS só são enviados em agendamentos de tipos de evento com as «Notificações por SMS» ativadas, e apenas quando o convidado deixou um número de telefone.
+admin-sms-help = Os convidados podem receber SMS quando o tipo de evento os tem ativados e deixam um número de telefone. Os anfitriões podem escolher os seus próprios alertas depois de verificarem um número de telemóvel.
 admin-sms-test-sent = Mensagem de teste enviada.
 admin-sms-test-checked = Credenciais aceitas.
 admin-sms-test-error = O gateway de SMS recusou o pedido.
@@ -1467,8 +1518,8 @@ admin-send-test-sms-hint-check = (deixe em branco para apenas verificar as crede
 admin-send-test-sms-hint-e164 = (formato E.164)
 admin-test-gateway = Testar o gateway
 admin-sms-clear-confirm = Eliminar a definição de SMS guardada no base de dados?
-admin-sms-allow-all = Permitir que qualquer utilizador ative os SMS nos seus tipos de evento
-admin-sms-allow-all-help = Desativado por predefinição: os SMS gastam crédito da conta configurada aqui, então apenas administradores podem colocar um tipo de evento em modo SMS.
+admin-sms-allow-all = Permitir que qualquer utilizador ative os SMS para os convidados e para si próprio
+admin-sms-allow-all-help = Por predefinição, só os administradores podem ativar os SMS. Todas as mensagens gastam crédito da conta configurada aqui.
 admin-save-policy = Guardar a política
 admin-guest-footer = Rodapé dos e-mails para convidados
 admin-guest-footer-help = Um texto curto acrescentado no fim de cada e-mail enviado aos convidados e participantes: confirmações, lembretes, cancelamentos, etc. Os e-mails para o anfitrião, e para o membro da equipa que reivindicou a marcação, não mudam.
@@ -1514,7 +1565,7 @@ admin-sev-stale = Desatualizado
 admin-fig-title = Números principais
 admin-chart-week-short = S{ $week }
 admin-chart-now = agora
-admin-chart-ended-key = Canceladas ou recusadas, contadas por baixo de cada semana
+admin-chart-ended-key = Canceladas, recusadas ou expiradas, contadas por baixo de cada semana
 admin-pct = { $value }%
 admin-att-review = Rever
 admin-att-smtp-error = A configuração SMTP do ambiente é inválida: não é enviado nenhum e-mail.
@@ -1551,6 +1602,7 @@ admin-status-title = Marcações por estado
 admin-status-empty = Ainda não há marcações.
 admin-st-cancelled = Canceladas
 admin-st-declined = Recusadas
+admin-st-expired = Expirada — Sem resposta
 admin-svc-title = Serviços
 admin-svc-email = E-mail (SMTP)
 admin-svc-sms = SMS
@@ -1802,8 +1854,8 @@ troubleshoot-detail-unsupported-recurrence = { $calendar } (uma regra de repeti�
 etf-pending-blocks-slot = Os pedidos pendentes bloqueiam o horário
 etf-pending-blocks-slot-help = Enquanto um pedido espera pela sua resposta, mais ninguém pode marcar essa hora, neste tipo de evento ou em qualquer outro seu.
 etf-pending-expiry = Expiração dos pedidos
-etf-pending-expiry-help = Um pedido a que não tenha respondido até lá é recusado automaticamente, e é pedido ao convidado que escolha outra hora. Expira mais cedo se a reunião ficar demasiado próxima para mais alguém poder marcar esse horário. Recebe um lembrete a meio do prazo.
-etf-pending-expiry-never = Nunca
+etf-pending-expiry-help = Os pedidos sem resposta expiram quando a reunião começa. Pode definir um prazo mais curto, que pode ser encurtado se as marcações fecharem mais cedo. Em qualquer dos casos, pode receber até dois lembretes com pelo menos duas horas de intervalo. Quando um pedido expira, é pedido ao convidado que escolha outra hora.
+etf-pending-expiry-never = Até ao início da reunião
 
 etf-pending-expiry-hours =
     { $hours ->
@@ -2203,6 +2255,7 @@ oauth-intro = Permitir que esta aplicação aceda ao Agendas.pt como { $email }?
 oauth-events = Consultar os tipos de evento a que tem acesso
 oauth-blocks = Consultar os períodos ocupados da sua agenda
 oauth-invites = Criar links de convite para marcações com as suas permissões
+oauth-profile-read = Consultar o ID da sua conta, o seu endereço de e-mail, se esse endereço está verificado e o seu fuso horário
 oauth-allow = Permitir acesso
 oauth-deny = Recusar
 
